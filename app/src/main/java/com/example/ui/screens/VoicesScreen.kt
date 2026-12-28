@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import android.content.Intent
+import android.speech.tts.TextToSpeech
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -73,6 +74,26 @@ import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.theme.ArabicSubtitleStyle
 import java.util.Locale
 
+private data class ArabicVoiceStyle(
+    val id: String,
+    val labelEn: String,
+    val labelAr: String,
+    val pitch: Float,
+    val rate: Float,
+    val prefersFemale: Boolean,
+)
+
+private val ArabicCharacterPresets = listOf(
+    ArabicVoiceStyle("msa_anchor", "News Anchor", "مذيع أخبار فصيح", 0.96f, 1.00f, false),
+    ArabicVoiceStyle("deep_story", "Deep Storyteller", "راوي قصص عميق", 0.84f, 0.92f, false),
+    ArabicVoiceStyle("warm_woman", "Warm Woman", "صوت نسائي دافئ", 1.12f, 0.98f, true),
+    ArabicVoiceStyle("bright_youth", "Bright Youth", "شاب حيوي", 1.08f, 1.06f, true),
+    ArabicVoiceStyle("calm_scholar", "Calm Scholar", "صوت هادئ ووقور", 0.90f, 0.89f, false),
+    ArabicVoiceStyle("anime_hero", "Anime / Drama", "أداء درامي / أنمي", 1.04f, 1.09f, false),
+    ArabicVoiceStyle("gentle_narrator", "Gentle Narrator", "راوية هادئة", 1.16f, 0.94f, true),
+    ArabicVoiceStyle("soft_whisper", "Soft & Low", "ناعم ومنخفض", 0.93f, 0.86f, false),
+)
+
 @Composable
 fun VoicesScreen(
     state: VoxDubUiState,
@@ -82,6 +103,8 @@ fun VoicesScreen(
     onPreviewText: (String, Float, Float, String?, Boolean) -> Unit,
     onRefreshVoices: () -> Unit,
     onAutoAssignDistinctVoices: () -> Unit = {},
+    onSwitchEngine: (String) -> Unit = {},
+    onToggleOfflineOnly: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -253,13 +276,93 @@ fun VoicesScreen(
                 }
             }
 
+            // TTS Engine Switcher & Arabic Character Presets
+            item {
+                Surface(
+                    shape = MaterialTheme.shapes.large,
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    modifier = Modifier.fillMaxWidth().border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.large),
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (state.ttsState.availableEngines.size > 1) {
+                            Text(s.ttsEngineLabel, style = MaterialTheme.typography.titleSmall)
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                state.ttsState.availableEngines.forEach { eng ->
+                                    FilterChip(
+                                        selected = state.ttsState.activeEnginePackage == eng.packageName,
+                                        onClick = { onSwitchEngine(eng.packageName) },
+                                        label = { Text(eng.label, maxLines = 1) },
+                                    )
+                                }
+                            }
+                        }
+                        Text(s.arabicStylesTitle, style = MaterialTheme.typography.titleSmall)
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            val arabicVoices = state.ttsState.voices.filter {
+                                it.isArabic && (!state.settings.offlineVoicesOnly || it.isOffline)
+                            }
+                            ArabicCharacterPresets.forEach { preset ->
+                                FilledTonalButton(
+                                    onClick = {
+                                        val pickedVoice = arabicVoices.firstOrNull {
+                                            if (preset.prefersFemale) it.genderHint == "female" else it.genderHint == "male"
+                                        } ?: arabicVoices.firstOrNull()
+                                        onPreviewText(
+                                            arabicTestText,
+                                            preset.pitch,
+                                            preset.rate,
+                                            pickedVoice?.name,
+                                            state.settings.preserveArabicHarakat,
+                                        )
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                ) {
+                                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(if (s.isArabic) preset.labelAr else preset.labelEn, maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(s.installedVoicesTitle, style = MaterialTheme.typography.titleMedium)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         FilterChip(selected = voiceFilter == "all", onClick = { voiceFilter = "all" }, label = { Text("All") })
                         FilterChip(selected = voiceFilter == "ar", onClick = { voiceFilter = "ar" }, label = { Text(s.arabicFilter) }, modifier = Modifier.testTag("filter_arabic_voices_chip"))
                         FilterChip(selected = voiceFilter == "ja", onClick = { voiceFilter = "ja" }, label = { Text(s.japaneseFilter) }, modifier = Modifier.testTag("filter_japanese_voices_chip"))
+                        FilterChip(
+                            selected = !state.settings.offlineVoicesOnly,
+                            onClick = onToggleOfflineOnly,
+                            label = { Text(s.showOnlineVoicesToggle, maxLines = 1) },
+                            modifier = Modifier.testTag("toggle_online_voices_chip"),
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                val intent = Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA)
+                                runCatching { context.startActivity(intent) }
+                                    .onFailure { runCatching { context.startActivity(Intent("com.android.settings.TTS_SETTINGS")) } }
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        ) {
+                            Icon(Icons.Rounded.SettingsVoice, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(s.installVoiceDataBtn, maxLines = 1)
+                        }
                     }
                 }
             }
@@ -278,7 +381,7 @@ fun VoicesScreen(
                     }
                 }
             } else {
-                items(availableVoices.take(24), key = { it.name }) { voice ->
+                items(availableVoices, key = { it.name }) { voice ->
                     Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
                         Row(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Column(modifier = Modifier.weight(1f)) {
@@ -407,7 +510,7 @@ private fun SpeakerCastCard(
                 }
                 DropdownMenu(expanded = voiceMenuOpen, onDismissRequest = { voiceMenuOpen = false }) {
                     DropdownMenuItem(text = { Text(s.autoPickVoice) }, onClick = { onUpdate(speaker.copy(voiceName = null, localeTag = null)); voiceMenuOpen = false })
-                    voices.take(16).forEach { v ->
+                    voices.forEach { v ->
                         DropdownMenuItem(text = { Text(v.displayName) }, onClick = { onUpdate(speaker.copy(voiceName = v.name, localeTag = v.localeTag)); voiceMenuOpen = false })
                     }
                 }

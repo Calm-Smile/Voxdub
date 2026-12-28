@@ -155,6 +155,16 @@ data class AppStrings(
     val voiceRealismTip: String,
     val singleVoiceWarning: String,
     val enableOnlineHint: String,
+    // New: Sync offset, scale modes, TTS engine switcher & Arabic voice styles
+    val syncOffsetLabel: String,
+    val resetLabel: String,
+    val scaleFit: String,
+    val scaleCrop: String,
+    val scaleStretch: String,
+    val ttsEngineLabel: String,
+    val showOnlineVoicesToggle: String,
+    val installVoiceDataBtn: String,
+    val arabicStylesTitle: String,
 )
 
 val EnglishStrings = AppStrings(
@@ -304,6 +314,15 @@ val EnglishStrings = AppStrings(
     voiceRealismTip = "VoxDub uses your device's installed TTS voices. Download Google's enhanced offline voice packs (or turn off Strict Offline Only in Settings) for much more natural, human-sounding speech.",
     singleVoiceWarning = "Only 1 voice pack is installed for this language, so speakers can only differ by subtle pitch/speed until another voice pack is added.",
     enableOnlineHint = "Tip: Turn off 'Strict Offline Voices Only' in Settings to unlock higher-quality HD voices when connected.",
+    syncOffsetLabel = "Subtitle Sync",
+    resetLabel = "Reset",
+    scaleFit = "Fit",
+    scaleCrop = "Crop",
+    scaleStretch = "Stretch",
+    ttsEngineLabel = "TTS Engine",
+    showOnlineVoicesToggle = "Show Online HD Voices",
+    installVoiceDataBtn = "Download Voice Packs",
+    arabicStylesTitle = "Arabic Voice Character Presets",
 )
 
 val ArabicStrings = AppStrings(
@@ -453,6 +472,15 @@ val ArabicStrings = AppStrings(
     voiceRealismTip = "يعتمد التطبيق على أصوات TTS المثبتة على جهازك. حمّل حزم الصوت المحسّنة (أو أوقف خيار الأصوات المحلية فقط) للحصول على نطق أكثر واقعية وطبيعية.",
     singleVoiceWarning = "توجد حزمة صوت واحدة فقط لهذه اللغة على جهازك، لذلك لن يختلف المتحدثون إلا في النبرة والسرعة حتى تثبّت حزمًا إضافية.",
     enableOnlineHint = "نصيحة: أوقف خيار «الأصوات المحلية فقط» في الإعدادات لتجربة الأصوات عالية الجودة عند توفر الإنترنت.",
+    syncOffsetLabel = "توقيت الترجمة",
+    resetLabel = "تصفير",
+    scaleFit = "احتواء",
+    scaleCrop = "قص",
+    scaleStretch = "تمدد",
+    ttsEngineLabel = "محرك الصوت",
+    showOnlineVoicesToggle = "إظهار أصوات HD عبر الإنترنت",
+    installVoiceDataBtn = "تحميل حزم الأصوات",
+    arabicStylesTitle = "أنماط أصوات عربية جاهزة",
 )
 
 val LocalAppStrings = staticCompositionLocalOf { EnglishStrings }

@@ -27,6 +27,8 @@ data class UserSettings(
     val subtitleTextColorHex: String = "#FFFFFF",
     val subtitleBgColorHex: String = "#0B0F15",
     val subtitleBgOpacity: Float = 0.78f,
+    val subtitleOffsetMs: Int = 0, // negative = earlier, positive = later (-5000..+5000ms)
+    val videoScaleMode: String = "fit", // "fit", "crop", "stretch"
     val ocrIntervalMs: Int = 900,
     val ocrCropTopFraction: Float = 0.72f,
     val ocrCropBottomFraction: Float = 0.96f,
@@ -50,6 +52,8 @@ class UserPreferencesRepository(private val context: Context) {
         val SUBTITLE_TEXT_COLOR = stringPreferencesKey("subtitle_text_color_hex")
         val SUBTITLE_BG_COLOR = stringPreferencesKey("subtitle_bg_color_hex")
         val SUBTITLE_BG_OPACITY = floatPreferencesKey("subtitle_bg_opacity")
+        val SUBTITLE_OFFSET_MS = intPreferencesKey("subtitle_offset_ms")
+        val VIDEO_SCALE_MODE = stringPreferencesKey("video_scale_mode")
         val OCR_INTERVAL = intPreferencesKey("ocr_interval_ms")
         val OCR_TOP = floatPreferencesKey("ocr_crop_top")
         val OCR_BOTTOM = floatPreferencesKey("ocr_crop_bottom")
@@ -72,6 +76,8 @@ class UserPreferencesRepository(private val context: Context) {
         subtitleTextColorHex = prefs[Keys.SUBTITLE_TEXT_COLOR] ?: "#FFFFFF",
         subtitleBgColorHex = prefs[Keys.SUBTITLE_BG_COLOR] ?: "#0B0F15",
         subtitleBgOpacity = (prefs[Keys.SUBTITLE_BG_OPACITY] ?: 0.78f).coerceIn(0f, 1f),
+        subtitleOffsetMs = (prefs[Keys.SUBTITLE_OFFSET_MS] ?: 0).coerceIn(-5000, 5000),
+        videoScaleMode = prefs[Keys.VIDEO_SCALE_MODE] ?: "fit",
         ocrIntervalMs = prefs[Keys.OCR_INTERVAL] ?: 900,
         ocrCropTopFraction = prefs[Keys.OCR_TOP] ?: 0.72f,
         ocrCropBottomFraction = prefs[Keys.OCR_BOTTOM] ?: 0.96f,
@@ -100,6 +106,8 @@ class UserPreferencesRepository(private val context: Context) {
             prefs[Keys.SUBTITLE_TEXT_COLOR] = updated.subtitleTextColorHex
             prefs[Keys.SUBTITLE_BG_COLOR] = updated.subtitleBgColorHex
             prefs[Keys.SUBTITLE_BG_OPACITY] = updated.subtitleBgOpacity.coerceIn(0f, 1f)
+            prefs[Keys.SUBTITLE_OFFSET_MS] = updated.subtitleOffsetMs.coerceIn(-5000, 5000)
+            prefs[Keys.VIDEO_SCALE_MODE] = updated.videoScaleMode
             prefs[Keys.OCR_INTERVAL] = updated.ocrIntervalMs.coerceIn(400, 3000)
             prefs[Keys.OCR_TOP] = updated.ocrCropTopFraction.coerceIn(0.10f, 0.90f)
             prefs[Keys.OCR_BOTTOM] = updated.ocrCropBottomFraction.coerceIn(0.25f, 1.0f)

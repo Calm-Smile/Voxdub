@@ -45,6 +45,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeDown
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.AutoGraph
 import androidx.compose.material.icons.rounded.CenterFocusStrong
 import androidx.compose.material.icons.rounded.ClosedCaption
@@ -82,12 +83,16 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -95,6 +100,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -106,6 +112,7 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
@@ -118,6 +125,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import coil.compose.AsyncImage
@@ -177,17 +185,37 @@ fun PlayerScreen(
     var isPlaying by remember(project?.id) { mutableStateOf(false) }
     var positionMs by remember(project?.id) { mutableLongStateOf(project?.lastPositionMs ?: 0L) }
     var durationMs by remember(project?.id) { mutableLongStateOf(project?.durationMs ?: 0L) }
+    var videoWidth by remember(project?.id) { mutableIntStateOf(0) }
+    var videoHeight by remember(project?.id) { mutableIntStateOf(0) }
+    var videoPixelRatio by remember(project?.id) { mutableFloatStateOf(1f) }
     var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
     var showStyleSheet by remember { mutableStateOf(false) }
     var showFullscreenControls by remember { mutableStateOf(true) }
-    var isLandscapeLocked by remember { mutableStateOf(false) }
+    // null = auto based on video aspect ratio; true = forced landscape; false = forced portrait
+    var manualLandscapeOverride by remember { mutableStateOf<Boolean?>(null) }
+
+    // Keep screen awake while video or demo script is playing
+    DisposableEffect(isPlaying, view) {
+        view.keepScreenOn = isPlaying
+        onDispose {
+            view.keepScreenOn = false
+        }
+    }
 
     BackHandler(enabled = isFullscreen) {
         onFullscreenChange(false)
     }
 
-    // Immersive system bars & orientation management for fullscreen video
-    DisposableEffect(isFullscreen, isLandscapeLocked) {
+    // Auto-orient fullscreen based on real video aspect ratio, with manual Rotate override
+    val isVideoLandscape = remember(videoWidth, videoHeight, videoPixelRatio) {
+        if (videoWidth > 0 && videoHeight > 0) {
+            (videoWidth * videoPixelRatio) >= videoHeight
+        } else {
+            true
+        }
+    }
+
+    DisposableEffect(isFullscreen, manualLandscapeOverride, isVideoLandscape) {
         val activity = context.findActivity()
         val window = activity?.window
         if (window != null) {
@@ -195,21 +223,22 @@ fun PlayerScreen(
             if (isFullscreen) {
                 controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
                 controller.hide(WindowInsetsCompat.Type.systemBars())
-                activity.requestedOrientation = if (isLandscapeLocked) {
+                val wantLandscape = manualLandscapeOverride ?: isVideoLandscape
+                activity.requestedOrientation = if (wantLandscape) {
                     ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                 } else {
-                    ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                 }
             } else {
                 controller.show(WindowInsetsCompat.Type.systemBars())
                 activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                isLandscapeLocked = false
+                manualLandscapeOverride = null
             }
         }
         onDispose {
             if (isFullscreen && window != null) {
                 WindowCompat.getInsetsController(window, view).show(WindowInsetsCompat.Type.systemBars())
-                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             }
         }
     }
@@ -276,6 +305,14 @@ fun PlayerScreen(
                     project?.let { onPersistPosition(it.id, exoPlayer.currentPosition, exoPlayer.duration) }
                 }
             }
+
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    videoWidth = videoSize.width
+                    videoHeight = videoSize.height
+                    videoPixelRatio = videoSize.pixelWidthHeightRatio.takeIf { it > 0f } ?: 1f
+                }
+            }
         }
         exoPlayer.addListener(listener)
         onDispose {
@@ -328,9 +365,10 @@ fun PlayerScreen(
     val speakerColors = remember(state.activeSpeakers) {
         state.activeSpeakers.associateBy { it.label }
     }
-    val activeCue = remember(state.activeCues, state.ttsState.activeCueId, positionMs) {
+    val syncedPosMs = (positionMs - state.settings.subtitleOffsetMs.toLong()).coerceAtLeast(0L)
+    val activeCue = remember(state.activeCues, state.ttsState.activeCueId, syncedPosMs) {
         state.activeCues.firstOrNull { it.id == state.ttsState.activeCueId }
-            ?: state.activeCues.firstOrNull { positionMs >= it.startMs && positionMs < it.endMs }
+            ?: state.activeCues.firstOrNull { syncedPosMs >= it.startMs && syncedPosMs < it.endMs }
     }
     val listState = rememberLazyListState()
     LaunchedEffect(activeCue?.id) {
@@ -396,6 +434,7 @@ fun PlayerScreen(
         BoxWithConstraints(
             modifier = viewportModifier
                 .background(Color(0xFF070A0F))
+                .clipToBounds()
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -404,26 +443,54 @@ fun PlayerScreen(
                     showFullscreenControls = !showFullscreenControls
                 },
         ) {
+            val containerWidth = maxWidth
             val viewportHeight = maxHeight
 
             if (hasRealVideo) {
-                AndroidView(
-                    factory = { ctx ->
-                        TextureView(ctx).apply {
-                            layoutParams = ViewGroup.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                            )
-                            exoPlayer.setVideoTextureView(this)
-                            textureViewRef = this
+                // Compute exact TextureView dimensions for Fit / Crop / Stretch
+                val videoAspect = if (videoWidth > 0 && videoHeight > 0) {
+                    ((videoWidth * videoPixelRatio) / videoHeight.toFloat()).coerceIn(0.25f, 4.0f)
+                } else {
+                    16f / 9f
+                }
+                val containerAspect = if (viewportHeight.value > 0f) {
+                    containerWidth.value / viewportHeight.value
+                } else {
+                    16f / 9f
+                }
+                val videoModifier = when (state.settings.videoScaleMode) {
+                    "stretch" -> Modifier.fillMaxSize()
+                    "crop" -> if (containerAspect > videoAspect) {
+                        Modifier.width(containerWidth).height(containerWidth / videoAspect)
+                    } else {
+                        Modifier.height(viewportHeight).width(viewportHeight * videoAspect)
+                    }
+                    else -> // "fit"
+                        if (containerAspect > videoAspect) {
+                            Modifier.height(viewportHeight).width(viewportHeight * videoAspect)
+                        } else {
+                            Modifier.width(containerWidth).height(containerWidth / videoAspect)
                         }
-                    },
-                    update = { tv ->
-                        textureViewRef = tv
-                        exoPlayer.setVideoTextureView(tv)
-                    },
-                    modifier = Modifier.fillMaxSize(),
-                )
+                }
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    AndroidView(
+                        factory = { ctx ->
+                            TextureView(ctx).apply {
+                                layoutParams = ViewGroup.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                )
+                                exoPlayer.setVideoTextureView(this)
+                                textureViewRef = this
+                            }
+                        },
+                        update = { tv ->
+                            textureViewRef = tv
+                            exoPlayer.setVideoTextureView(tv)
+                        },
+                        modifier = videoModifier,
+                    )
+                }
             } else {
                 val previewPainter = if (LocalInspectionMode.current) {
                     painterResource(R.drawable.img_player_standby)
@@ -552,12 +619,49 @@ fun PlayerScreen(
                                 modifier = Modifier.size(20.dp),
                             )
                         }
+                        if (hasRealVideo) {
+                            val nextScale = when (state.settings.videoScaleMode) {
+                                "fit" -> "crop"
+                                "crop" -> "stretch"
+                                else -> "fit"
+                            }
+                            val scaleLabel = when (state.settings.videoScaleMode) {
+                                "crop" -> s.scaleCrop
+                                "stretch" -> s.scaleStretch
+                                else -> s.scaleFit
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = Color(0xB30B0F15),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clickable { onUpdateSettings { it.copy(videoScaleMode = nextScale) } }
+                                    .testTag("cycle_scale_mode_button"),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.AspectRatio,
+                                        contentDescription = scaleLabel,
+                                        tint = Color(0xFFF8FAFC),
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Text(scaleLabel, style = MaterialTheme.typography.labelSmall, color = Color(0xFFF8FAFC))
+                                }
+                            }
+                        }
                         if (isFullscreen) {
                             IconButton(
-                                onClick = { isLandscapeLocked = !isLandscapeLocked },
+                                onClick = {
+                                    val currentlyLandscape = manualLandscapeOverride ?: isVideoLandscape
+                                    manualLandscapeOverride = !currentlyLandscape
+                                },
                                 colors = IconButtonDefaults.iconButtonColors(
                                     containerColor = Color(0xB30B0F15),
-                                    contentColor = if (isLandscapeLocked) MaterialTheme.colorScheme.secondary else Color(0xFFCBD5E1),
+                                    contentColor = if (manualLandscapeOverride != null) MaterialTheme.colorScheme.secondary else Color(0xFFCBD5E1),
                                 ),
                                 modifier = Modifier.testTag("rotate_fullscreen_button"),
                             ) {
@@ -702,6 +806,14 @@ fun PlayerScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text(s.subtitleStyleTitle, style = MaterialTheme.typography.titleLarge)
+                // Manual Subtitle Sync Offset inside live sheet
+                SubtitleSyncOffsetRow(
+                    offsetMs = state.settings.subtitleOffsetMs,
+                    onOffsetChange = { newOffset ->
+                        onUpdateSettings { it.copy(subtitleOffsetMs = newOffset.coerceIn(-5000, 5000)) }
+                        onSeekPerformed()
+                    },
+                )
                 SubtitleStyleControls(
                     settings = state.settings,
                     onUpdateSettings = onUpdateSettings,
@@ -833,6 +945,17 @@ fun PlayerScreen(
                             }
                         }
 
+                        // Manual Subtitle Sync Offset Control (shift earlier/later)
+                        if (state.activeCues.isNotEmpty()) {
+                            SubtitleSyncOffsetRow(
+                                offsetMs = state.settings.subtitleOffsetMs,
+                                onOffsetChange = { newOffset ->
+                                    onUpdateSettings { it.copy(subtitleOffsetMs = newOffset.coerceIn(-5000, 5000)) }
+                                    onSeekPerformed()
+                                },
+                            )
+                        }
+
                         if (state.activeCues.isEmpty()) {
                             Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
                                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -858,7 +981,7 @@ fun PlayerScreen(
                                         speakerColor = spColor,
                                         isActive = cue.id == activeCue?.id,
                                         preserveHarakat = state.settings.preserveArabicHarakat,
-                                        onClick = { seekTo(cue.startMs) },
+                                        onClick = { seekTo((cue.startMs + state.settings.subtitleOffsetMs).coerceAtLeast(0L)) },
                                     )
                                 }
                             }
@@ -1182,6 +1305,91 @@ private fun NoVideoSelectedState(
             }
             OutlinedButton(onClick = onLoadArabicDemo, modifier = Modifier.testTag("player_empty_demo")) {
                 Text(s.arabicDemo)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SubtitleSyncOffsetRow(
+    offsetMs: Int,
+    onOffsetChange: (Int) -> Unit,
+) {
+    val s = LocalAppStrings.current
+    val formattedOffset = remember(offsetMs) {
+        val seconds = offsetMs / 1000f
+        when {
+            offsetMs > 0 -> String.format(Locale.US, "+%.1fs", seconds)
+            offsetMs < 0 -> String.format(Locale.US, "%.1fs", seconds)
+            else -> "0.0s"
+        }
+    }
+    Surface(
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = s.syncOffsetLabel,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = formattedOffset,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = if (offsetMs == 0) {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        },
+                        modifier = Modifier.testTag("subtitle_offset_value"),
+                    )
+                    if (offsetMs != 0) {
+                        TextButton(
+                            onClick = { onOffsetChange(0) },
+                            contentPadding = PaddingValues(horizontal = 8.dp),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("subtitle_offset_reset"),
+                        ) {
+                            Text(s.resetLabel, style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                listOf(-500 to "-0.5s", -100 to "-0.1s", 100 to "+0.1s", 500 to "+0.5s").forEach { (delta, label) ->
+                    FilledTonalButton(
+                        onClick = { onOffsetChange((offsetMs + delta).coerceIn(-5000, 5000)) },
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .minimumInteractiveComponentSize()
+                            .testTag("subtitle_offset_${if (delta < 0) "m" else "p"}${kotlin.math.abs(delta)}"),
+                    ) {
+                        Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                    }
+                }
             }
         }
     }

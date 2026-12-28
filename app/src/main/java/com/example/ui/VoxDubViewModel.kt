@@ -62,6 +62,8 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
     private val statusBanner = MutableStateFlow<String?>(null)
     private val searchQuery = MutableStateFlow("")
     private var lastPersistedPosMs = -1L
+    private var lastPrefetchedAnchorId: Long? = null
+    private val inFlightTranslations = mutableSetOf<String>()
 
     private val activeProjectFlow = selectedProjectId.flatMapLatest { id ->
         if (id == null) flowOf(null) else container.repository.observeProject(id)
@@ -257,40 +259,43 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
         val project = state.activeProject ?: return
         if (!isPlaying || state.playbackMode != PlaybackMode.SUBTITLE_DUB) return
 
+        // Manual sync offset: negative = fire earlier, positive = fire later
+        val syncedPosMs = (positionMs - state.settings.subtitleOffsetMs.toLong()).coerceAtLeast(0L)
         val speakersMap = state.activeSpeakers.associateBy { it.label }
+        val targetLang = state.settings.translateTargetLang
         val needsTranslation = state.settings.autoTranslateSubtitles &&
-            !state.settings.translateSourceLang.equals(state.settings.translateTargetLang, ignoreCase = true)
+            !state.settings.translateSourceLang.equals(targetLang, ignoreCase = true)
+
+        // Proactively pre-translate upcoming cues so voice speaks with ZERO lag when cue arrives
+        if (needsTranslation) {
+            prefetchUpcomingTranslations(syncedPosMs, state.activeCues, targetLang)
+        }
+
+        val activeAtPos = state.activeCues.firstOrNull { syncedPosMs >= it.startMs && syncedPosMs < it.endMs }
+        val cueNeedsTrans = activeAtPos != null && needsTranslation &&
+            !activeAtPos.languageCode.equals(targetLang, ignoreCase = true)
 
         val cue = container.ttsEngine.onPlaybackTick(
-            positionMs = positionMs,
+            positionMs = syncedPosMs,
             cues = state.activeCues,
             speakersByLabel = speakersMap,
             preserveHarakat = state.settings.preserveArabicHarakat,
             offlineOnly = state.settings.offlineVoicesOnly,
             fitRateToCue = state.settings.fitSpeechRateToCue,
-            // Wait to speak only when translating to a DIFFERENT language
-            suppressSpeak = needsTranslation && state.activeCues.any {
-                positionMs >= it.startMs && positionMs < it.endMs &&
-                    !it.languageCode.equals(state.settings.translateTargetLang, ignoreCase = true)
-            },
+            // Suppress raw-source speech only while translating into another language
+            suppressSpeak = cueNeedsTrans,
         )
 
-        if (cue != null && needsTranslation &&
-            !cue.languageCode.equals(state.settings.translateTargetLang, ignoreCase = true)
-        ) {
-            viewModelScope.launch {
-                val translated = container.voiceTranslator.translateOffline(
-                    text = cue.text,
-                    sourceCode = cue.languageCode,
-                    targetCode = state.settings.translateTargetLang,
-                )
-                val sp = speakersMap[cue.speakerLabel]
-                val spIdx = state.activeSpeakers.indexOfFirst { it.label == cue.speakerLabel }.coerceAtLeast(0)
-                val spoken = translated ?: cue.text
+        if (cue != null && needsTranslation && !cue.languageCode.equals(targetLang, ignoreCase = true)) {
+            val sp = speakersMap[cue.speakerLabel]
+            val spIdx = state.activeSpeakers.indexOfFirst { it.label == cue.speakerLabel }.coerceAtLeast(0)
+            val cached = container.voiceTranslator.getCachedTranslation(cue.text, cue.languageCode, targetLang)
+            if (cached != null) {
+                // Instant zero-lag path from look-ahead cache!
                 container.ttsEngine.speakDirect(
-                    text = spoken,
+                    text = cached,
                     speakerLabel = cue.speakerLabel,
-                    languageCode = if (translated != null) state.settings.translateTargetLang else cue.languageCode,
+                    languageCode = targetLang,
                     speakerIndex = spIdx,
                     pitch = sp?.pitchMultiplier ?: 1.0f,
                     rate = sp?.rateMultiplier ?: 1.0f,
@@ -299,6 +304,27 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
                     preserveHarakat = state.settings.preserveArabicHarakat,
                     flushQueue = true,
                 )
+            } else {
+                viewModelScope.launch {
+                    val translated = container.voiceTranslator.translateOffline(
+                        text = cue.text,
+                        sourceCode = cue.languageCode,
+                        targetCode = targetLang,
+                    )
+                    val spoken = translated ?: cue.text
+                    container.ttsEngine.speakDirect(
+                        text = spoken,
+                        speakerLabel = cue.speakerLabel,
+                        languageCode = if (translated != null) targetLang else cue.languageCode,
+                        speakerIndex = spIdx,
+                        pitch = sp?.pitchMultiplier ?: 1.0f,
+                        rate = sp?.rateMultiplier ?: 1.0f,
+                        voiceName = sp?.voiceName,
+                        offlineOnly = state.settings.offlineVoicesOnly,
+                        preserveHarakat = state.settings.preserveArabicHarakat,
+                        flushQueue = true,
+                    )
+                }
             }
         }
 
@@ -306,6 +332,36 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
             lastPersistedPosMs = positionMs
             viewModelScope.launch {
                 container.repository.updatePlaybackPosition(project.id, positionMs)
+            }
+        }
+    }
+
+    private fun prefetchUpcomingTranslations(
+        syncedPosMs: Long,
+        cues: List<SubtitleCueEntity>,
+        targetLang: String,
+    ) {
+        if (cues.isEmpty()) return
+        val nextIdx = cues.indexOfFirst { it.endMs > syncedPosMs }
+        if (nextIdx < 0) return
+        val anchorId = cues[nextIdx].id
+        if (anchorId == lastPrefetchedAnchorId) return
+        lastPrefetchedAnchorId = anchorId
+
+        val upcoming = cues.subList(nextIdx, (nextIdx + 6).coerceAtMost(cues.size))
+            .filter { !it.languageCode.equals(targetLang, ignoreCase = true) }
+        if (upcoming.isEmpty()) return
+
+        viewModelScope.launch {
+            for (c in upcoming) {
+                if (container.voiceTranslator.getCachedTranslation(c.text, c.languageCode, targetLang) != null) continue
+                val key = "${c.languageCode}->$targetLang|${c.text}"
+                if (!inFlightTranslations.add(key)) continue
+                try {
+                    container.voiceTranslator.translateOffline(c.text, c.languageCode, targetLang)
+                } finally {
+                    inFlightTranslations.remove(key)
+                }
             }
         }
     }
@@ -602,6 +658,11 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
 
     fun refreshVoices() {
         container.ttsEngine.refreshVoices()
+    }
+
+    fun switchTtsEngine(packageName: String) {
+        container.ttsEngine.switchEngine(packageName)
+        statusBanner.value = "Switching TTS engine…"
     }
 
     fun downloadLanguagePack(code: String) {

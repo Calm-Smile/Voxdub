@@ -81,6 +81,8 @@ class OfflineVoiceTranslator(private val context: Context) {
     private var speechRecognizer: SpeechRecognizer? = null
     private var activeTranslator: Translator? = null
     private var activePair: Pair<String, String>? = null
+    private val verifiedPairs = mutableSetOf<Pair<String, String>>()
+    private val translationCache = java.util.concurrent.ConcurrentHashMap<String, String>()
     private var keepListening = false
     private var consecutiveErrors = 0
     private val rmsSamples = ArrayDeque<Float>()
@@ -126,6 +128,18 @@ class OfflineVoiceTranslator(private val context: Context) {
         }
     }
 
+    fun getCachedTranslation(text: String, sourceCode: String, targetCode: String): String? {
+        if (text.isBlank()) return null
+        if (sourceCode.equals(targetCode, ignoreCase = true)) return text
+        return translationCache[cacheKey(sourceCode, targetCode, text)]
+    }
+
+    fun clearTranslationCache() {
+        translationCache.clear()
+    }
+
+    private fun cacheKey(src: String, tgt: String, text: String): String = "$src->$tgt|$text"
+
     suspend fun translateOffline(
         text: String,
         sourceCode: String,
@@ -133,6 +147,9 @@ class OfflineVoiceTranslator(private val context: Context) {
     ): String? {
         if (text.isBlank()) return null
         if (sourceCode.equals(targetCode, ignoreCase = true)) return text
+
+        val key = cacheKey(sourceCode, targetCode, text)
+        translationCache[key]?.let { return it }
 
         val src = TranslateLanguage.fromLanguageTag(sourceCode) ?: return null
         val tgt = TranslateLanguage.fromLanguageTag(targetCode) ?: return null
@@ -153,10 +170,19 @@ class OfflineVoiceTranslator(private val context: Context) {
         }
 
         return try {
-            translator.downloadModelIfNeeded(DownloadConditions.Builder().build()).awaitTask()
-            refreshDownloadedModels()
-            translator.translate(text).awaitTask()
+            // Only verify/download the model once per language pair so subsequent cues translate in milliseconds
+            if (pair !in verifiedPairs) {
+                translator.downloadModelIfNeeded(DownloadConditions.Builder().build()).awaitTask()
+                verifiedPairs.add(pair)
+                refreshDownloadedModels()
+            }
+            val translated = translator.translate(text).awaitTask()
+            if (translated.isNotBlank()) {
+                translationCache[key] = translated
+            }
+            translated
         } catch (t: Throwable) {
+            verifiedPairs.remove(pair)
             _state.value = _state.value.copy(
                 statusMessage = "Download ${languageDisplayName(sourceCode)} & ${languageDisplayName(targetCode)} packs in Settings for offline translation.",
             )

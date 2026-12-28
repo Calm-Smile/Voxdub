@@ -27,10 +27,17 @@ data class TtsVoiceInfo(
     val genderHint: String = "neutral", // "male", "female", "neutral"
 )
 
+data class TtsEngineInfo(
+    val packageName: String,
+    val label: String,
+)
+
 data class TtsEngineState(
     val isReady: Boolean = false,
     val isSpeaking: Boolean = false,
     val activeEngineLabel: String = "Initializing…",
+    val activeEnginePackage: String = "",
+    val availableEngines: List<TtsEngineInfo> = emptyList(),
     val activeCueId: Long? = null,
     val lastSpokenText: String = "",
     val lastSpeakerLabel: String = "",
@@ -52,9 +59,9 @@ class TtsDubEngine(context: Context) {
         initializeEngine()
     }
 
-    fun initializeEngine() {
+    fun initializeEngine(enginePackage: String? = null) {
         runCatching { tts?.shutdown() }
-        tts = TextToSpeech(appContext) { status ->
+        val listener = TextToSpeech.OnInitListener { status ->
             if (status == TextToSpeech.SUCCESS) {
                 configureEngine()
             } else {
@@ -65,6 +72,17 @@ class TtsDubEngine(context: Context) {
                 )
             }
         }
+        tts = if (!enginePackage.isNullOrBlank()) {
+            TextToSpeech(appContext, listener, enginePackage)
+        } else {
+            TextToSpeech(appContext, listener)
+        }
+    }
+
+    fun switchEngine(enginePackage: String) {
+        if (enginePackage.isBlank()) return
+        _state.value = _state.value.copy(isReady = false, activeEngineLabel = "Switching…")
+        initializeEngine(enginePackage)
     }
 
     private fun configureEngine() {
@@ -148,9 +166,19 @@ class TtsDubEngine(context: Context) {
         val hasOfflineArabic = mapped.any { it.isArabic && it.isOffline }
         val enginePkg = runCatching { engine.defaultEngine.orEmpty() }.getOrDefault("")
         val shortEngineName = enginePkg.substringAfterLast('.').ifBlank { "Native TTS" }
+        val enginesList = runCatching {
+            engine.engines.orEmpty().map { info ->
+                TtsEngineInfo(
+                    packageName = info.name,
+                    label = info.label?.takeIf { it.isNotBlank() } ?: info.name.substringAfterLast('.'),
+                )
+            }
+        }.getOrDefault(emptyList())
         _state.value = _state.value.copy(
             isReady = true,
             activeEngineLabel = shortEngineName,
+            activeEnginePackage = enginePkg,
+            availableEngines = enginesList,
             voices = mapped,
             hasOfflineArabicVoice = hasOfflineArabic,
             statusNote = if (!hasOfflineArabic) {

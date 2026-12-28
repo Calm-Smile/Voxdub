@@ -293,6 +293,10 @@ fun VoxDubApp(
                                 onPreviewText = viewModel::previewText,
                                 onRefreshVoices = viewModel::refreshVoices,
                                 onAutoAssignDistinctVoices = viewModel::autoAssignDistinctVoices,
+                                onSwitchEngine = viewModel::switchTtsEngine,
+                                onToggleOfflineOnly = {
+                                    viewModel.updateSettings { s -> s.copy(offlineVoicesOnly = !s.offlineVoicesOnly) }
+                                },
                             )
                         }
                         composable(VoxDubRoute.Settings.route) {
