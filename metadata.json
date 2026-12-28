@@ -1,0 +1,6 @@
+{
+  "name": "VoxDub",
+  "description": "Offline video player that turns subtitles into natural multi-speaker dubbed voice with full Arabic harakat support, speaker pitch matching, hardcoded subtitle screen reading, and voice translation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

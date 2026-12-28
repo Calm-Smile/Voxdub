@@ -1,0 +1,227 @@
+package com.example.data.repository
+
+import android.content.Context
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.provider.OpenableColumns
+import com.example.data.db.SpeakerProfileEntity
+import com.example.data.db.SubtitleCueEntity
+import com.example.data.db.VideoProjectEntity
+import com.example.data.db.VoxDubDao
+import com.example.engine.audio.AudioPitchProfiler
+import com.example.engine.audio.PitchAnalysisSummary
+import com.example.engine.subtitle.SubtitleParser
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withContext
+
+class VoxDubRepository(
+    private val context: Context,
+    private val dao: VoxDubDao,
+    private val pitchProfiler: AudioPitchProfiler,
+) {
+    val projectsFlow: Flow<List<VideoProjectEntity>> = dao.observeProjects()
+
+    fun observeProject(projectId: Long): Flow<VideoProjectEntity?> = dao.observeProjectById(projectId)
+
+    fun observeCues(projectId: Long): Flow<List<SubtitleCueEntity>> = dao.observeCuesForProject(projectId)
+
+    fun observeSpeakers(projectId: Long): Flow<List<SpeakerProfileEntity>> = dao.observeSpeakersForProject(projectId)
+
+    suspend fun importVideoUri(uri: Uri): Long = withContext(Dispatchers.IO) {
+        val title = queryDisplayName(uri)?.substringBeforeLast('.')?.ifBlank { "Untitled Video" } ?: "Untitled Video"
+        val durationMs = queryVideoDurationMs(uri)
+        val project = VideoProjectEntity(
+            title = title,
+            uriString = uri.toString(),
+            durationMs = durationMs,
+            lastPlayedAtMs = System.currentTimeMillis(),
+        )
+        dao.insertProject(project)
+    }
+
+    suspend fun attachSubtitleUri(
+        projectId: Long,
+        subtitleUri: Uri,
+        preserveHarakat: Boolean,
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        runCatching {
+            val fileName = queryDisplayName(subtitleUri)
+            val bytes = context.contentResolver.openInputStream(subtitleUri)?.use { it.readBytes() }
+                ?: error("Unable to open subtitle file")
+            val content = SubtitleParser.decodeBytes(bytes)
+            val parsed = SubtitleParser.parse(content, fileName, preserveHarakat)
+            if (parsed.cues.isEmpty()) {
+                error("No valid timed cues found. Supported formats: SRT, VTT, ASS/SSA.")
+            }
+
+            val speakers = parsed.speakers.map { sp ->
+                SpeakerProfileEntity(
+                    projectId = projectId,
+                    label = sp.label,
+                    colorHex = sp.colorHex,
+                    pitchMultiplier = sp.pitchMultiplier,
+                    rateMultiplier = sp.rateMultiplier,
+                    tonePreset = sp.tonePreset.name,
+                    cueCount = sp.cueCount,
+                )
+            }
+            val cues = parsed.cues.map { c ->
+                SubtitleCueEntity(
+                    projectId = projectId,
+                    cueIndex = c.cueIndex,
+                    startMs = c.startMs,
+                    endMs = c.endMs,
+                    text = c.text,
+                    rawText = c.rawText,
+                    speakerLabel = c.speakerLabel,
+                    languageCode = c.languageCode,
+                    isRtl = c.isRtl,
+                    hasHarakat = c.hasHarakat,
+                )
+            }
+            dao.replaceProjectTranscript(
+                projectId = projectId,
+                cues = cues,
+                speakers = speakers,
+                subtitleUri = subtitleUri.toString(),
+                format = parsed.format,
+                languageCode = parsed.primaryLanguage,
+                hasHarakat = parsed.hasHarakat,
+            )
+            cues.size
+        }
+    }
+
+    /**
+     * Explicit user-triggered sample script featuring native Arabic with full harakat
+     * and multi-speaker dialogue turns so users can audition TTS & speaker matching immediately
+     * without even importing a video file yet.
+     */
+    suspend fun createArabicDemoScript(preserveHarakat: Boolean): Long = withContext(Dispatchers.IO) {
+        val sampleSrt = """
+            1
+            00:00:00,400 --> 00:00:04,500
+            الراوي: مَرْحَبًا بِكُمْ فِي فُوكْس دَابْ، مُشَغِّلُ الْفِيدْيُو الذَّكِيُّ بِالتَّشْكِيلِ الْكَامِلِ.
+
+            2
+            00:00:04,900 --> 00:00:09,200
+            سارة: هَلْ يَقْرَأُ هٰذَا التَّطْبِيقُ النُّصُوصَ الْعَرَبِيَّةَ دُونَ الْحَاجَةِ إِلَى الْإِنْتَرْنِت؟
+
+            3
+            00:00:09,600 --> 00:00:14,400
+            عمر: نَعَمْ بِالْتَّأْكِيدِ! وَيُمَيِّزُ كُلَّ مُتَحَدِّثٍ بِطَبَقَةِ صَوْتِهِ وَنَبْرَتِهِ الْخَاصَّةِ.
+
+            4
+            00:00:14,900 --> 00:00:19,800
+            الراوي: يُمْكِنُكَ أَيْضًا تَفْعِيلُ قِرَاءَةِ الشَّاشَةِ أَوْ التَّرْجَمَةِ الصَّوْتِيَّةِ الْفَوْرِيَّةِ.
+
+            5
+            00:00:20,300 --> 00:00:25,000
+            سارة: رَائِعٌ جِدًّا! التَّشْكِيلُ يَجْعَلُ النُّطْقَ وَاضِحًا وَطَبِيعِيًّا لِلْغَايَةِ.
+        """.trimIndent()
+
+        val parsed = SubtitleParser.parse(sampleSrt, "arabic_demo.srt", preserveHarakat)
+        val projectId = dao.insertProject(
+            VideoProjectEntity(
+                title = "Arabic Harakat Studio Demo",
+                uriString = "",
+                subtitleFormat = "SRT",
+                durationMs = 26_000L,
+                languageCode = "ar",
+                hasHarakat = true,
+                isDemoScript = true,
+                cueCount = parsed.cues.size,
+                speakerCount = parsed.speakers.size,
+                lastPlayedAtMs = System.currentTimeMillis(),
+            )
+        )
+        val speakers = parsed.speakers.map { sp ->
+            SpeakerProfileEntity(
+                projectId = projectId,
+                label = sp.label,
+                colorHex = sp.colorHex,
+                pitchMultiplier = sp.pitchMultiplier,
+                rateMultiplier = sp.rateMultiplier,
+                tonePreset = sp.tonePreset.name,
+                cueCount = sp.cueCount,
+            )
+        }
+        val cues = parsed.cues.map { c ->
+            SubtitleCueEntity(
+                projectId = projectId,
+                cueIndex = c.cueIndex,
+                startMs = c.startMs,
+                endMs = c.endMs,
+                text = c.text,
+                rawText = c.rawText,
+                speakerLabel = c.speakerLabel,
+                languageCode = c.languageCode,
+                isRtl = c.isRtl,
+                hasHarakat = c.hasHarakat,
+            )
+        }
+        dao.replaceProjectTranscript(
+            projectId = projectId,
+            cues = cues,
+            speakers = speakers,
+            subtitleUri = null,
+            format = "SRT",
+            languageCode = "ar",
+            hasHarakat = true,
+        )
+        projectId
+    }
+
+    suspend fun analyzeProjectPitch(projectId: Long): PitchAnalysisSummary = withContext(Dispatchers.IO) {
+        val project = dao.getProjectById(projectId) ?: return@withContext PitchAnalysisSummary(
+            emptyList(), emptyList(), 0, "Project not found."
+        )
+        val cues = dao.getCuesForProject(projectId)
+        val speakers = dao.getSpeakersForProject(projectId)
+        val summary = pitchProfiler.analyzeVideoCues(project.uriString, cues, speakers)
+        summary.cueResults.forEach { res ->
+            dao.updateCueAudioMetrics(res.cueId, res.pitchHz, res.rmsEnergy)
+        }
+        summary.updatedSpeakers.forEach { sp ->
+            dao.updateSpeaker(sp)
+        }
+        if (summary.analyzedCount > 0) {
+            dao.updateProject(project.copy(pitchAnalyzed = true))
+        }
+        summary
+    }
+
+    suspend fun updatePlaybackPosition(projectId: Long, positionMs: Long) {
+        dao.updatePlaybackPosition(projectId, positionMs)
+    }
+
+    suspend fun updateDuration(projectId: Long, durationMs: Long) {
+        dao.updateDuration(projectId, durationMs)
+    }
+
+    suspend fun updateSpeaker(speaker: SpeakerProfileEntity) {
+        dao.updateSpeaker(speaker)
+    }
+
+    suspend fun deleteProject(projectId: Long) {
+        dao.deleteProjectById(projectId)
+    }
+
+    private fun queryDisplayName(uri: Uri): String? = runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+    }.getOrNull()
+
+    private fun queryVideoDurationMs(uri: Uri): Long = runCatching {
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(context, uri)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+        } finally {
+            retriever.release()
+        }
+    }.getOrDefault(0L)
+}
