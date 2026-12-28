@@ -165,6 +165,11 @@ data class AppStrings(
     val showOnlineVoicesToggle: String,
     val installVoiceDataBtn: String,
     val arabicStylesTitle: String,
+    val syncEarlierHint: String,
+    val syncLaterHint: String,
+    val syncExactHint: String,
+    val cancelLabel: String,
+    val untranscribedCueHint: String,
 )
 
 val EnglishStrings = AppStrings(
@@ -323,6 +328,11 @@ val EnglishStrings = AppStrings(
     showOnlineVoicesToggle = "Show Online HD Voices",
     installVoiceDataBtn = "Download Voice Packs",
     arabicStylesTitle = "Arabic Voice Character Presets",
+    syncEarlierHint = "Subtitles show earlier (use when text is late)",
+    syncLaterHint = "Subtitles show later (use when text is early)",
+    syncExactHint = "In sync (no shift)",
+    cancelLabel = "Cancel",
+    untranscribedCueHint = "No speech recognized — tap to edit",
 )
 
 val ArabicStrings = AppStrings(
@@ -481,6 +491,11 @@ val ArabicStrings = AppStrings(
     showOnlineVoicesToggle = "إظهار أصوات HD عبر الإنترنت",
     installVoiceDataBtn = "تحميل حزم الأصوات",
     arabicStylesTitle = "أنماط أصوات عربية جاهزة",
+    syncEarlierHint = "تظهر الترجمة أبكر (إذا كانت متأخرة)",
+    syncLaterHint = "تظهر الترجمة متأخرة أكثر (إذا كانت مبكرة)",
+    syncExactHint = "متزامنة تمامًا (بدون إزاحة)",
+    cancelLabel = "إلغاء",
+    untranscribedCueHint = "لم يُلتقط كلام — اضغط للتعديل",
 )
 
 val LocalAppStrings = staticCompositionLocalOf { EnglishStrings }

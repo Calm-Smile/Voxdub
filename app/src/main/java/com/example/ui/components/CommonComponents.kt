@@ -202,6 +202,8 @@ fun SubtitleCueCard(
     preserveHarakat: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    offsetMs: Int = 0,
+    untranscribedHint: String = "No speech recognized — tap to edit",
 ) {
     val containerColor = if (isActive) {
         MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
@@ -242,21 +244,36 @@ fun SubtitleCueCard(
                             modifier = Modifier.size(16.dp),
                         )
                     }
+                    val displayStart = (cue.startMs + offsetMs).coerceAtLeast(0L)
+                    val displayEnd = (cue.endMs + offsetMs).coerceAtLeast(displayStart)
                     Text(
-                        text = "${formatTimecode(cue.startMs)} → ${formatTimecode(cue.endMs)}",
+                        text = "${formatTimecode(displayStart)} → ${formatTimecode(displayEnd)}",
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = when {
+                            isActive -> MaterialTheme.colorScheme.primary
+                            offsetMs != 0 -> MaterialTheme.colorScheme.secondary
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        },
                     )
                 }
             }
             Spacer(modifier = Modifier.height(8.dp))
-            CompositionLocalProvider(LocalLayoutDirection provides direction) {
+            if (cue.text.isBlank()) {
                 Text(
-                    text = if (preserveHarakat) cue.text else com.example.engine.subtitle.ArabicTextUtils.stripHarakat(cue.text),
-                    style = if (cue.isRtl) ArabicSubtitleStyle else MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurface,
+                    text = untranscribedHint,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.fillMaxWidth(),
                 )
+            } else {
+                CompositionLocalProvider(LocalLayoutDirection provides direction) {
+                    Text(
+                        text = if (preserveHarakat) cue.text else com.example.engine.subtitle.ArabicTextUtils.stripHarakat(cue.text),
+                        style = if (cue.isRtl) ArabicSubtitleStyle else MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
             if (cue.hasHarakat) {
                 val s = com.example.ui.i18n.LocalAppStrings.current

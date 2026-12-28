@@ -239,7 +239,7 @@ class TtsDubEngine(context: Context) {
                 lastSpeakerLabel = activeCue.speakerLabel,
             )
 
-            if (!suppressSpeak) {
+            if (!suppressSpeak && spokenText.isNotBlank()) {
                 speakInternal(
                     text = spokenText,
                     languageCode = activeCue.languageCode,
@@ -253,7 +253,7 @@ class TtsDubEngine(context: Context) {
                 )
             }
         }
-        return activeCue
+        return if (activeCue.text.isBlank()) null else activeCue
     }
 
     fun speakDirect(

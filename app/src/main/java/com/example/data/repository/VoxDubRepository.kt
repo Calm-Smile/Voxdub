@@ -204,11 +204,19 @@ class VoxDubRepository(
         summary.cueResults.forEach { res ->
             dao.updateCueAudioMetrics(res.cueId, res.pitchHz, res.rmsEnergy)
         }
-        summary.updatedSpeakers.forEach { sp ->
-            dao.updateSpeaker(sp)
-        }
-        if (summary.analyzedCount > 0) {
-            dao.updateProject(project.copy(pitchAnalyzed = true))
+        if (summary.didRediarize && summary.updatedSpeakers.isNotEmpty()) {
+            dao.replaceProjectSpeakers(
+                projectId = projectId,
+                speakers = summary.updatedSpeakers,
+                cueSpeakerAssignments = summary.cueSpeakerAssignments,
+            )
+        } else {
+            summary.updatedSpeakers.forEach { sp ->
+                dao.updateSpeaker(sp)
+            }
+            if (summary.analyzedCount > 0) {
+                dao.updateProject(project.copy(pitchAnalyzed = true))
+            }
         }
         summary
     }
@@ -255,10 +263,8 @@ class VoxDubRepository(
             offlineOnly = offlineOnly,
         )
         val cues = segments.mapIndexed { idx, seg ->
-            val raw = cueTexts.getOrElse(idx) { "" }.ifBlank {
-                "Segment ${idx + 1} (${seg.speakerLabel})"
-            }
-            val cleaned = com.example.engine.subtitle.ArabicTextUtils.cleanSubtitleText(raw, preserveHarakat)
+            val raw = cueTexts.getOrElse(idx) { "" }.trim()
+            val cleaned = if (raw.isBlank()) "" else com.example.engine.subtitle.ArabicTextUtils.cleanSubtitleText(raw, preserveHarakat)
             SubtitleCueEntity(
                 projectId = projectId,
                 cueIndex = idx,

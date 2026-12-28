@@ -27,7 +27,7 @@ data class UserSettings(
     val subtitleTextColorHex: String = "#FFFFFF",
     val subtitleBgColorHex: String = "#0B0F15",
     val subtitleBgOpacity: Float = 0.78f,
-    val subtitleOffsetMs: Int = 0, // negative = earlier, positive = later (-5000..+5000ms)
+    val subtitleOffsetMs: Int = 0, // negative = earlier, positive = later (-60000..+60000ms)
     val videoScaleMode: String = "fit", // "fit", "crop", "stretch"
     val ocrIntervalMs: Int = 900,
     val ocrCropTopFraction: Float = 0.72f,
@@ -76,7 +76,7 @@ class UserPreferencesRepository(private val context: Context) {
         subtitleTextColorHex = prefs[Keys.SUBTITLE_TEXT_COLOR] ?: "#FFFFFF",
         subtitleBgColorHex = prefs[Keys.SUBTITLE_BG_COLOR] ?: "#0B0F15",
         subtitleBgOpacity = (prefs[Keys.SUBTITLE_BG_OPACITY] ?: 0.78f).coerceIn(0f, 1f),
-        subtitleOffsetMs = (prefs[Keys.SUBTITLE_OFFSET_MS] ?: 0).coerceIn(-5000, 5000),
+        subtitleOffsetMs = (prefs[Keys.SUBTITLE_OFFSET_MS] ?: 0).coerceIn(-60_000, 60_000),
         videoScaleMode = prefs[Keys.VIDEO_SCALE_MODE] ?: "fit",
         ocrIntervalMs = prefs[Keys.OCR_INTERVAL] ?: 900,
         ocrCropTopFraction = prefs[Keys.OCR_TOP] ?: 0.72f,
@@ -106,7 +106,7 @@ class UserPreferencesRepository(private val context: Context) {
             prefs[Keys.SUBTITLE_TEXT_COLOR] = updated.subtitleTextColorHex
             prefs[Keys.SUBTITLE_BG_COLOR] = updated.subtitleBgColorHex
             prefs[Keys.SUBTITLE_BG_OPACITY] = updated.subtitleBgOpacity.coerceIn(0f, 1f)
-            prefs[Keys.SUBTITLE_OFFSET_MS] = updated.subtitleOffsetMs.coerceIn(-5000, 5000)
+            prefs[Keys.SUBTITLE_OFFSET_MS] = updated.subtitleOffsetMs.coerceIn(-60_000, 60_000)
             prefs[Keys.VIDEO_SCALE_MODE] = updated.videoScaleMode
             prefs[Keys.OCR_INTERVAL] = updated.ocrIntervalMs.coerceIn(400, 3000)
             prefs[Keys.OCR_TOP] = updated.ocrCropTopFraction.coerceIn(0.10f, 0.90f)

@@ -14,6 +14,8 @@ import com.example.engine.audio.TtsEngineState
 import com.example.engine.subtitle.TonePreset
 import com.example.engine.translate.TranslatorState
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -64,6 +66,8 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
     private var lastPersistedPosMs = -1L
     private var lastPrefetchedAnchorId: Long? = null
     private val inFlightTranslations = mutableSetOf<String>()
+    private val liveSubtitleOffsetMs = MutableStateFlow<Int?>(null)
+    private var stripJob: Job? = null
 
     private val activeProjectFlow = selectedProjectId.flatMapLatest { id ->
         if (id == null) flowOf(null) else container.repository.observeProject(id)
@@ -90,12 +94,19 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
         ocrStatusNote,
     ) { frames, note -> frames to note }
 
+    private val effectiveSettingsFlow = combine(
+        container.preferences.settingsFlow,
+        liveSubtitleOffsetMs,
+    ) { prefs, liveOffset ->
+        if (liveOffset != null) prefs.copy(subtitleOffsetMs = liveOffset) else prefs
+    }
+
     private val coreDataFlow = combine(
         container.repository.projectsFlow,
         activeProjectFlow,
         activeCuesFlow,
         activeSpeakersFlow,
-        container.preferences.settingsFlow,
+        effectiveSettingsFlow,
     ) { projects, active, cues, speakers, settings ->
         CoreData(projects, active, cues, speakers, settings)
     }
@@ -374,6 +385,17 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
+    fun setSubtitleOffset(newOffsetMs: Int) {
+        val clamped = newOffsetMs.coerceIn(-60_000, 60_000)
+        // Update live flow synchronously so UI & active cue shift on the very next frame (0 ms lag)
+        liveSubtitleOffsetMs.value = clamped
+        lastPrefetchedAnchorId = null
+        container.ttsEngine.resetSyncCursor()
+        viewModelScope.launch {
+            container.preferences.update { it.copy(subtitleOffsetMs = clamped) }
+        }
+    }
+
     fun onSeekPerformed() {
         container.ttsEngine.resetSyncCursor()
     }
@@ -444,93 +466,143 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
      * Android 13+ without the microphone, skips translation when source == target (direct same-language
      * conversion), or translates offline via ML Kit packs when different, then saves into Room.
      */
+    fun cancelStripAudio() {
+        stripJob?.cancel()
+        stripJob = null
+        container.videoAudioExtractor.cleanupTempFiles()
+        container.voiceTranslator.updateStripProgress(
+            isStripping = false,
+            progressText = "Cancelled audio scan.",
+        )
+    }
+
     fun stripAndConvertVideoAudio() {
         val state = uiState.value
         val project = state.activeProject ?: return
         if (project.uriString.isBlank() || state.translatorState.isStrippingAudio) return
 
-        viewModelScope.launch {
+        stripJob?.cancel()
+        stripJob = viewModelScope.launch {
             val srcLang = state.settings.translateSourceLang
             val tgtLang = state.settings.translateTargetLang
             val isSameLanguage = srcLang.equals(tgtLang, ignoreCase = true)
 
-            container.voiceTranslator.updateStripProgress(true, "Stripping audio track from video…")
-            val stripResult = container.videoAudioExtractor.stripAndSegmentVideoAudio(
-                videoUriString = project.uriString,
-                onProgress = { msg -> container.voiceTranslator.updateStripProgress(true, msg) },
-            )
-
-            if (stripResult.segments.isEmpty()) {
-                container.voiceTranslator.updateStripProgress(
-                    isStripping = false,
-                    progressText = stripResult.message,
-                    wavPath = stripResult.fullWavFile?.absolutePath,
-                    segmentCount = 0,
+            try {
+                container.voiceTranslator.updateStripProgress(true, "Opening full video audio track…")
+                val stripResult = container.videoAudioExtractor.stripAndSegmentVideoAudio(
+                    videoUriString = project.uriString,
+                    onProgress = { msg -> container.voiceTranslator.updateStripProgress(true, msg) },
                 )
-                return@launch
-            }
 
-            val supportsDirectStt = container.voiceTranslator.supportsDirectFileTranscription()
-            val transcribedCount: Int
-            val finalTexts = mutableListOf<String>()
-
-            if (supportsDirectStt) {
-                var okCount = 0
-                stripResult.segments.forEachIndexed { idx, seg ->
+                if (stripResult.segments.isEmpty()) {
                     container.voiceTranslator.updateStripProgress(
-                        true,
-                        "Transcribing segment ${idx + 1}/${stripResult.segments.size} offline (${seg.speakerLabel})…",
+                        isStripping = false,
+                        progressText = stripResult.message,
+                        wavPath = null,
+                        segmentCount = 0,
                     )
-                    val heard = container.voiceTranslator.transcribeStrippedPcmSegment(seg.pcm16kFile, srcLang)
-                    if (!heard.isNullOrBlank()) {
-                        okCount++
-                        val finalText = if (isSameLanguage) {
-                            heard
-                        } else {
-                            container.voiceTranslator.translateOffline(heard, srcLang, tgtLang) ?: heard
+                    return@launch
+                }
+
+                val supportsDirectStt = container.voiceTranslator.supportsDirectFileTranscription()
+                var transcribedCount = 0
+                var translatedCount = 0
+                var lastFatalSttError: String? = null
+                var consecutiveFatalErrors = 0
+                val finalTexts = MutableList(stripResult.segments.size) { "" }
+
+                if (supportsDirectStt) {
+                    var abortedStt = false
+                    for (idx in stripResult.segments.indices) {
+                        val seg = stripResult.segments[idx]
+                        container.voiceTranslator.updateStripProgress(
+                            true,
+                            "Transcribing ${idx + 1}/${stripResult.segments.size} (${seg.speakerLabel})…",
+                        )
+                        val stt = container.voiceTranslator.transcribeStrippedPcmSegmentDetailed(seg.pcm16kFile, srcLang)
+                        if (!stt.text.isNullOrBlank()) {
+                            transcribedCount++
+                            consecutiveFatalErrors = 0
+                            if (isSameLanguage) {
+                                finalTexts[idx] = stt.text
+                                translatedCount++
+                            } else {
+                                val translated = container.voiceTranslator.translateOffline(stt.text, srcLang, tgtLang)
+                                if (!translated.isNullOrBlank()) {
+                                    translatedCount++
+                                    finalTexts[idx] = translated
+                                } else {
+                                    finalTexts[idx] = stt.text
+                                }
+                            }
+                        } else if (!stt.errorMessage.isNullOrBlank()) {
+                            lastFatalSttError = stt.errorMessage
+                            // Abort early on repeated systemic errors (missing pack / unsupported service)
+                            // so we don't stall for minutes failing on hundreds of segments.
+                            val isFatal = stt.errorCode == android.speech.SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ||
+                                stt.errorCode == android.speech.SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
+                                stt.errorCode == android.speech.SpeechRecognizer.ERROR_CANNOT_CHECK_SUPPORT ||
+                                stt.errorCode == android.speech.SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ||
+                                stt.errorCode == android.speech.SpeechRecognizer.ERROR_AUDIO ||
+                                stt.errorCode == android.speech.SpeechRecognizer.ERROR_CLIENT ||
+                                stt.errorCode == android.speech.SpeechRecognizer.ERROR_SERVER_DISCONNECTED
+                            if (isFatal) {
+                                consecutiveFatalErrors++
+                                if (transcribedCount == 0 && consecutiveFatalErrors >= 3) {
+                                    abortedStt = true
+                                    break
+                                }
+                            }
                         }
-                        finalTexts.add(finalText)
-                    } else {
-                        finalTexts.add("")
+                        if (idx < stripResult.segments.lastIndex) {
+                            delay(120L)
+                        }
+                    }
+                    if (abortedStt) {
+                        statusBanner.value = "Auto-transcription stopped: ${lastFatalSttError ?: "offline speech pack unavailable"}."
                     }
                 }
-                transcribedCount = okCount
-            } else {
-                transcribedCount = 0
-                repeat(stripResult.segments.size) { finalTexts.add("") }
-            }
 
-            val savedCount = container.repository.saveStrippedTranscript(
-                projectId = project.id,
-                segments = stripResult.segments,
-                speakerPitchesHz = stripResult.speakerPitchesHz,
-                cueTexts = finalTexts,
-                languageCode = tgtLang,
-                preserveHarakat = state.settings.preserveArabicHarakat,
-                availableVoices = state.ttsState.voices,
-                offlineOnly = state.settings.offlineVoicesOnly,
-            )
+                val savedCount = container.repository.saveStrippedTranscript(
+                    projectId = project.id,
+                    segments = stripResult.segments,
+                    speakerPitchesHz = stripResult.speakerPitchesHz,
+                    cueTexts = finalTexts,
+                    languageCode = if (translatedCount > 0 || isSameLanguage) tgtLang else srcLang,
+                    preserveHarakat = state.settings.preserveArabicHarakat,
+                    availableVoices = state.ttsState.voices,
+                    offlineOnly = state.settings.offlineVoicesOnly,
+                )
 
-            val summary = when {
-                transcribedCount > 0 && isSameLanguage ->
-                    "Stripped & converted $transcribedCount/$savedCount same-language segments (${stripResult.speakerPitchesHz.size} matched voice profile(s)). Ready to play!"
-                transcribedCount > 0 ->
-                    "Stripped & translated $transcribedCount/$savedCount segments ($srcLang → $tgtLang) with matched speaker pitch. Ready to play!"
-                !supportsDirectStt ->
-                    "Stripped $savedCount timed speech segments & matched speaker pitch (${stripResult.speakerPitchesHz.size} voice(s)). Direct file STT requires Android 13+; tap any cue to paste/edit text or use Live Mic."
-                else ->
-                    "Stripped $savedCount timed speech segments & matched speaker pitch. Install the offline $srcLang speech recognition pack in Android Settings for automatic transcription."
-            }
+                val speakerCount = stripResult.speakerPitchesHz.size.coerceAtLeast(1)
+                val summary = when {
+                    transcribedCount > 0 && isSameLanguage ->
+                        "Found $savedCount segments across $speakerCount voice(s) and transcribed $transcribedCount line(s) (same-language)."
+                    transcribedCount > 0 && translatedCount == 0 ->
+                        "Transcribed $transcribedCount/$savedCount lines, but translation ($srcLang → $tgtLang) failed. Download both offline packs in Settings."
+                    transcribedCount > 0 ->
+                        "Found $savedCount segments across $speakerCount voice(s) • transcribed $transcribedCount & translated $translatedCount ($srcLang → $tgtLang)."
+                    !supportsDirectStt ->
+                        "Found $savedCount timed segments across $speakerCount voice(s). Direct file speech-to-text requires Android 13+; attach SRT/VTT/ASS subtitles or use Live Mic."
+                    !lastFatalSttError.isNullOrBlank() ->
+                        "Found $savedCount segments across $speakerCount voice(s), but speech-to-text returned: $lastFatalSttError. Attach SRT/VTT/ASS subtitles or download the offline $srcLang speech pack."
+                    else ->
+                        "Found $savedCount timed segments across $speakerCount voice(s), but no clear speech was recognized. Try installing the offline $srcLang speech pack in Android Settings or attaching subtitles."
+                }
 
-            container.voiceTranslator.updateStripProgress(
-                isStripping = false,
-                progressText = summary,
-                wavPath = stripResult.fullWavFile?.absolutePath,
-                segmentCount = savedCount,
-            )
-            statusBanner.value = summary
-            if (transcribedCount > 0) {
-                playbackMode.value = PlaybackMode.SUBTITLE_DUB
+                container.voiceTranslator.updateStripProgress(
+                    isStripping = false,
+                    progressText = summary,
+                    wavPath = null,
+                    segmentCount = savedCount,
+                )
+                statusBanner.value = summary
+                if (transcribedCount > 0) {
+                    playbackMode.value = PlaybackMode.SUBTITLE_DUB
+                }
+            } finally {
+                container.videoAudioExtractor.cleanupTempFiles()
+                stripJob = null
             }
         }
     }
@@ -678,6 +750,8 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     override fun onCleared() {
+        stripJob?.cancel()
+        container.videoAudioExtractor.cleanupTempFiles()
         container.voiceTranslator.stopLiveListening()
         container.ttsEngine.stopSpeaking()
         super.onCleared()

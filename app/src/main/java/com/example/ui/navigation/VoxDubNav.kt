@@ -276,6 +276,8 @@ fun VoxDubApp(
                                     }
                                 },
                                 onStripAndConvertAudio = viewModel::stripAndConvertVideoAudio,
+                                onCancelStripAudio = viewModel::cancelStripAudio,
+                                onSetSubtitleOffset = viewModel::setSubtitleOffset,
                                 onStartVoiceTranslate = viewModel::startVoiceTranslation,
                                 onStopVoiceTranslate = viewModel::stopVoiceTranslation,
                                 onAnalyzePitch = viewModel::analyzeActiveProjectPitch,

@@ -25,6 +25,8 @@ data class PitchAnalysisSummary(
     val updatedSpeakers: List<SpeakerProfileEntity>,
     val analyzedCount: Int,
     val message: String,
+    val cueSpeakerAssignments: Map<Long, String> = emptyMap(),
+    val didRediarize: Boolean = false,
 )
 
 /**
@@ -67,10 +69,11 @@ class AudioPitchProfiler(private val context: Context) {
             codec.configure(audioInfo.format, null, null, 0)
             codec.start()
 
-            // Sample up to 48 cues evenly distributed across the video
-            val step = (cues.size / 48).coerceAtLeast(1)
+            // Sample up to 180 cues evenly distributed across the full movie for multi-speaker accuracy
+            val step = (cues.size / 180).coerceAtLeast(1)
             val sampleCues = cues.filterIndexed { index, _ -> index % step == 0 }
             val results = mutableListOf<CuePitchResult>()
+            val acousticSamples = mutableListOf<VoiceClusterer.Sample>()
             val speakerPitches = mutableMapOf<String, MutableList<Float>>()
             val speakerEnergies = mutableMapOf<String, MutableList<Float>>()
             val speakerCharRates = mutableMapOf<String, MutableList<Float>>()
@@ -89,9 +92,20 @@ class AudioPitchProfiler(private val context: Context) {
                 if (monoSamples.size < sampleRate / 12) continue
 
                 val rms = computeRms(monoSamples)
+                val zcr = computeZcr(monoSamples, 0, monoSamples.size)
                 val pitchHz = estimateMedianPitchYin(monoSamples, sampleRate)
                 results.add(CuePitchResult(cue.id, pitchHz, rms))
                 if (pitchHz != null) {
+                    acousticSamples.add(
+                        VoiceClusterer.Sample(
+                            id = cue.id,
+                            startMs = cue.startMs,
+                            endMs = cue.endMs,
+                            pitchHz = pitchHz,
+                            rmsEnergy = rms,
+                            zcr = zcr,
+                        )
+                    )
                     speakerPitches.getOrPut(cue.speakerLabel) { mutableListOf() }.add(pitchHz)
                 }
                 speakerEnergies.getOrPut(cue.speakerLabel) { mutableListOf() }.add(rms)
@@ -113,6 +127,96 @@ class AudioPitchProfiler(private val context: Context) {
             val allEnergies = results.map { it.rmsEnergy }.filter { it > 0.005f }
             val mixMedianEnergy = if (allEnergies.isNotEmpty()) median(allEnergies) else 0.08f
             val targetLang = cues.firstOrNull()?.languageCode ?: "en"
+            val projectId = speakers.firstOrNull()?.projectId ?: cues.first().projectId
+            val energyByCueId = results.associate { it.cueId to it.rmsEnergy }
+
+            // Automatic multi-speaker diarization when SRT/VTT only has generic labels ("Speaker 1", "Speaker 2")
+            val genericOnly = VoiceClusterer.hasOnlyGenericLabels(speakers.map { it.label })
+            if (genericOnly && acousticSamples.size >= 6) {
+                val clustered = VoiceClusterer.cluster(
+                    samples = acousticSamples,
+                    labelPrefix = "Speaker",
+                    maxClusters = 8,
+                )
+                if (clustered.clusters.size > speakers.size || clustered.clusters.size >= 2) {
+                    val assignedByCueId = mutableMapOf<Long, String>()
+                    var lastLabel = clustered.clusters.first().label
+                    val cueOrder = cues.sortedBy { it.startMs }
+                    for (idx in cueOrder.indices) {
+                        val c = cueOrder[idx]
+                        val direct = clustered.labelBySampleId[c.id]
+                        if (direct != null) {
+                            assignedByCueId[c.id] = direct
+                            lastLabel = direct
+                        } else {
+                            // If this cue is immediately back-to-back with a different original speaker label, pick another cluster
+                            val prev = cueOrder.getOrNull(idx - 1)
+                            val differentTurn = prev != null && prev.speakerLabel != c.speakerLabel && clustered.clusters.size >= 2
+                            val propagated = if (differentTurn) {
+                                clustered.clusters.firstOrNull { it.label != lastLabel }?.label ?: lastLabel
+                            } else {
+                                lastLabel
+                            }
+                            assignedByCueId[c.id] = propagated
+                            lastLabel = propagated
+                        }
+                    }
+
+                    val usedVoiceNames = mutableSetOf<String>()
+                    val discoveredSpeakers = clustered.clusters.mapIndexed { idx, cluster ->
+                        val memberEnergies = cluster.sampleIds.mapNotNull { energyByCueId[it] }
+                        val relEnergy = if (memberEnergies.isNotEmpty() && mixMedianEnergy > 0.001f) {
+                            median(memberEnergies) / mixMedianEnergy
+                        } else 1.0f
+                        val medianPitch = cluster.medianPitchHz
+                        val wantsHighVoice = medianPitch >= 175f
+                        val matchedVoice = pickVoiceForRegister(availableVoices, targetLang, wantsHighVoice, usedVoiceNames)
+                        if (matchedVoice != null) usedVoiceNames.add(matchedVoice.name)
+                        val voiceBaselineHz = when {
+                            matchedVoice?.genderHint == "female" -> 205f
+                            matchedVoice?.genderHint == "male" -> 128f
+                            wantsHighVoice -> 195f
+                            else -> 135f
+                        }
+                        val rawMult = medianPitch / voiceBaselineHz
+                        val naturalMult = (1f + (rawMult - 1f) * 0.55f).coerceIn(0.82f, 1.22f)
+                        val rateMult = when {
+                            relEnergy > 1.28f -> 1.04f
+                            relEnergy < 0.72f -> 0.94f
+                            else -> 1.00f
+                        }
+                        val tone = when {
+                            medianPitch < 125f && relEnergy <= 1.05f -> TonePreset.DEEP_CALM
+                            medianPitch < 150f -> TonePreset.WARM_NARRATOR
+                            medianPitch > 210f && relEnergy > 1.15f -> TonePreset.ENERGETIC
+                            medianPitch > 180f -> TonePreset.BRIGHT_CLEAR
+                            relEnergy < 0.75f -> TonePreset.SOFT_LOW
+                            else -> TonePreset.EXPRESSIVE
+                        }
+                        SpeakerProfileEntity(
+                            projectId = projectId,
+                            label = cluster.label,
+                            colorHex = com.example.ui.theme.SpeakerColorsHex[idx % com.example.ui.theme.SpeakerColorsHex.size],
+                            voiceName = matchedVoice?.name,
+                            localeTag = matchedVoice?.localeTag,
+                            pitchMultiplier = roundToStep(naturalMult, 0.02f),
+                            rateMultiplier = roundToStep(rateMult, 0.02f),
+                            tonePreset = tone.name,
+                            estimatedPitchHz = medianPitch,
+                            cueCount = assignedByCueId.values.count { it == cluster.label },
+                        )
+                    }
+
+                    return@withContext PitchAnalysisSummary(
+                        cueResults = results,
+                        updatedSpeakers = discoveredSpeakers,
+                        analyzedCount = results.size,
+                        message = "YIN analyzed ${results.size} cues and discovered ${discoveredSpeakers.size} distinct speaker voices offline.",
+                        cueSpeakerAssignments = assignedByCueId,
+                        didRediarize = true,
+                    )
+                }
+            }
 
             val usedVoiceNames = mutableSetOf<String>()
             val updatedSpeakers = speakers.mapIndexed { idx, speaker ->

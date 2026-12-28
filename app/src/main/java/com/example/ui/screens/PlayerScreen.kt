@@ -168,6 +168,8 @@ fun PlayerScreen(
     onOcrScriptChange: (String) -> Unit = {},
     onSelectPair: (String, String) -> Unit = { _, _ -> },
     onStripAndConvertAudio: () -> Unit,
+    onCancelStripAudio: () -> Unit = {},
+    onSetSubtitleOffset: (Int) -> Unit = {},
     onStartVoiceTranslate: () -> Unit,
     onStopVoiceTranslate: () -> Unit,
     onAnalyzePitch: () -> Unit,
@@ -366,9 +368,8 @@ fun PlayerScreen(
         state.activeSpeakers.associateBy { it.label }
     }
     val syncedPosMs = (positionMs - state.settings.subtitleOffsetMs.toLong()).coerceAtLeast(0L)
-    val activeCue = remember(state.activeCues, state.ttsState.activeCueId, syncedPosMs) {
-        state.activeCues.firstOrNull { it.id == state.ttsState.activeCueId }
-            ?: state.activeCues.firstOrNull { syncedPosMs >= it.startMs && syncedPosMs < it.endMs }
+    val activeCue = remember(state.activeCues, syncedPosMs) {
+        state.activeCues.firstOrNull { syncedPosMs >= it.startMs && syncedPosMs < it.endMs }
     }
     val listState = rememberLazyListState()
     LaunchedEffect(activeCue?.id) {
@@ -810,8 +811,8 @@ fun PlayerScreen(
                 SubtitleSyncOffsetRow(
                     offsetMs = state.settings.subtitleOffsetMs,
                     onOffsetChange = { newOffset ->
-                        onUpdateSettings { it.copy(subtitleOffsetMs = newOffset.coerceIn(-5000, 5000)) }
-                        onSeekPerformed()
+                        val clamped = newOffset.coerceIn(-60_000, 60_000)
+                        onSetSubtitleOffset(clamped)
                     },
                 )
                 SubtitleStyleControls(
@@ -950,8 +951,8 @@ fun PlayerScreen(
                             SubtitleSyncOffsetRow(
                                 offsetMs = state.settings.subtitleOffsetMs,
                                 onOffsetChange = { newOffset ->
-                                    onUpdateSettings { it.copy(subtitleOffsetMs = newOffset.coerceIn(-5000, 5000)) }
-                                    onSeekPerformed()
+                                    val clamped = newOffset.coerceIn(-60_000, 60_000)
+                                    onSetSubtitleOffset(clamped)
                                 },
                             )
                         }
@@ -981,6 +982,8 @@ fun PlayerScreen(
                                         speakerColor = spColor,
                                         isActive = cue.id == activeCue?.id,
                                         preserveHarakat = state.settings.preserveArabicHarakat,
+                                        offsetMs = state.settings.subtitleOffsetMs,
+                                        untranscribedHint = s.untranscribedCueHint,
                                         onClick = { seekTo((cue.startMs + state.settings.subtitleOffsetMs).coerceAtLeast(0L)) },
                                     )
                                 }
@@ -1162,19 +1165,33 @@ fun PlayerScreen(
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
-                                        Button(
-                                            onClick = onStripAndConvertAudio,
-                                            enabled = hasRealVideo && !state.translatorState.isStrippingAudio,
-                                            modifier = Modifier.fillMaxWidth().testTag("strip_video_audio_button"),
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
                                         ) {
+                                            Button(
+                                                onClick = onStripAndConvertAudio,
+                                                enabled = hasRealVideo && !state.translatorState.isStrippingAudio,
+                                                modifier = Modifier.weight(1f).testTag("strip_video_audio_button"),
+                                            ) {
+                                                if (state.translatorState.isStrippingAudio) {
+                                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
+                                                    Spacer(modifier = Modifier.width(8.dp))
+                                                    Text(state.translatorState.stripProgressText ?: s.profiling, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                } else {
+                                                    Icon(Icons.Rounded.AutoGraph, contentDescription = null, modifier = Modifier.size(18.dp))
+                                                    Spacer(modifier = Modifier.width(8.dp))
+                                                    Text(if (isSameLang) s.stripDirectBtn else s.stripTranslateBtn, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                }
+                                            }
                                             if (state.translatorState.isStrippingAudio) {
-                                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
-                                                Spacer(modifier = Modifier.width(8.dp))
-                                                Text(state.translatorState.stripProgressText ?: s.profiling, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                            } else {
-                                                Icon(Icons.Rounded.AutoGraph, contentDescription = null, modifier = Modifier.size(18.dp))
-                                                Spacer(modifier = Modifier.width(8.dp))
-                                                Text(if (isSameLang) s.stripDirectBtn else s.stripTranslateBtn, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                OutlinedButton(
+                                                    onClick = onCancelStripAudio,
+                                                    modifier = Modifier.testTag("cancel_strip_audio_button"),
+                                                ) {
+                                                    Text(s.cancelLabel, maxLines = 1)
+                                                }
                                             }
                                         }
                                         if (state.translatorState.stripProgressText != null && !state.translatorState.isStrippingAudio) {
@@ -1324,6 +1341,11 @@ private fun SubtitleSyncOffsetRow(
             else -> "0.0s"
         }
     }
+    val directionHint = when {
+        offsetMs < 0 -> s.syncEarlierHint
+        offsetMs > 0 -> s.syncLaterHint
+        else -> s.syncExactHint
+    }
     Surface(
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -1333,18 +1355,27 @@ private fun SubtitleSyncOffsetRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = s.syncOffsetLabel,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = s.syncOffsetLabel,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = directionHint,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -1374,16 +1405,24 @@ private fun SubtitleSyncOffsetRow(
                 }
             }
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                listOf(-500 to "-0.5s", -100 to "-0.1s", 100 to "+0.1s", 500 to "+0.5s").forEach { (delta, label) ->
+                listOf(
+                    -5000 to "-5s",
+                    -500 to "-0.5s",
+                    -100 to "-0.1s",
+                    100 to "+0.1s",
+                    500 to "+0.5s",
+                    5000 to "+5s",
+                ).forEach { (delta, label) ->
                     FilledTonalButton(
-                        onClick = { onOffsetChange((offsetMs + delta).coerceIn(-5000, 5000)) },
-                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                        onClick = { onOffsetChange((offsetMs + delta).coerceIn(-60_000, 60_000)) },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                         modifier = Modifier
-                            .weight(1f)
                             .minimumInteractiveComponentSize()
                             .testTag("subtitle_offset_${if (delta < 0) "m" else "p"}${kotlin.math.abs(delta)}"),
                     ) {

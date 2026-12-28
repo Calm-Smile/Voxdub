@@ -52,6 +52,9 @@ interface VoxDubDao {
     @Query("UPDATE subtitle_cues SET text = :text, languageCode = :languageCode, isRtl = :isRtl, hasHarakat = :hasHarakat WHERE id = :cueId")
     suspend fun updateCueText(cueId: Long, text: String, languageCode: String, isRtl: Boolean, hasHarakat: Boolean)
 
+    @Query("UPDATE subtitle_cues SET speakerLabel = :speakerLabel WHERE id = :cueId")
+    suspend fun updateCueSpeaker(cueId: Long, speakerLabel: String)
+
     @Query("SELECT * FROM speaker_profiles WHERE projectId = :projectId ORDER BY cueCount DESC, label ASC")
     fun observeSpeakersForProject(projectId: Long): Flow<List<SpeakerProfileEntity>>
 
@@ -93,5 +96,20 @@ interface VoxDubDao {
                 pitchAnalyzed = false,
             )
         )
+    }
+
+    @Transaction
+    suspend fun replaceProjectSpeakers(
+        projectId: Long,
+        speakers: List<SpeakerProfileEntity>,
+        cueSpeakerAssignments: Map<Long, String>,
+    ) {
+        deleteSpeakersForProject(projectId)
+        insertSpeakers(speakers)
+        cueSpeakerAssignments.forEach { (cueId, label) ->
+            updateCueSpeaker(cueId, label)
+        }
+        val project = getProjectById(projectId) ?: return
+        updateProject(project.copy(speakerCount = speakers.size, pitchAnalyzed = true))
     }
 }

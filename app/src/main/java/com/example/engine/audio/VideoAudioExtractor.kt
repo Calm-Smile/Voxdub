@@ -3,15 +3,16 @@ package com.example.engine.audio
 import android.content.Context
 import android.media.MediaCodec
 import android.media.MediaExtractor
-import android.media.MediaFormat
 import android.net.Uri
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import kotlin.math.abs
+import java.util.Locale
+import kotlin.coroutines.coroutineContext
 import kotlin.math.sqrt
 
 data class StrippedSpeechSegment(
@@ -34,20 +35,22 @@ data class VideoAudioStripResult(
 )
 
 /**
- * Strips the audio track directly from a local video file offline using MediaExtractor + MediaCodec,
- * resamples to 16 kHz mono 16-bit PCM, performs Energy + ZCR Voice Activity Detection (VAD) to
- * isolate exact speech segments (startMs..endMs), analyzes every segment's YIN pitch (Hz), and
- * clusters speakers automatically by vocal pitch register.
+ * Streams the audio track directly from a local video file offline using MediaExtractor + MediaCodec.
+ * Resamples frame-by-frame to 16 kHz mono PCM with constant memory (< 2 MB RAM even for 3-hour movies),
+ * performs adaptive Energy Voice Activity Detection (VAD) with NO artificial 40-segment or 3-minute cap,
+ * profiles each speech segment's YIN pitch (Hz) + ZCR brightness, and clusters speakers automatically
+ * into up to 8 distinct voice profiles using [VoiceClusterer].
  */
 class VideoAudioExtractor(
     private val context: Context,
     private val pitchProfiler: AudioPitchProfiler,
 ) {
     private val targetRate = 16_000
+    private val frameSize = targetRate / 50 // 320 samples = 20 ms
 
     suspend fun stripAndSegmentVideoAudio(
         videoUriString: String,
-        maxDurationMs: Long = 180_000L, // Cap initial strip at 3 minutes so RAM & cache stay bounded
+        maxDurationMs: Long = Long.MAX_VALUE,
         onProgress: (String) -> Unit = {},
     ): VideoAudioStripResult = withContext(Dispatchers.IO) {
         if (videoUriString.isBlank()) {
@@ -63,6 +66,11 @@ class VideoAudioExtractor(
 
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
+        val workDir = File(context.cacheDir, "voxdub_strip").apply {
+            if (exists()) deleteRecursively()
+            mkdirs()
+        }
+
         try {
             onProgress("Opening video audio track…")
             extractor.setDataSource(context, Uri.parse(videoUriString), null)
@@ -72,35 +80,163 @@ class VideoAudioExtractor(
                     "This video has no audio track to strip.",
                 )
 
+            val trackDurationMs = audioInfo.durationMs.coerceAtLeast(0L)
             codec = MediaCodec.createDecoderByType(audioInfo.mime)
             codec.configure(audioInfo.format, null, null, 0)
             codec.start()
 
             val srcRate = audioInfo.sampleRate
             val channels = audioInfo.channels
-            val workDir = File(context.cacheDir, "voxdub_strip").apply {
-                if (exists()) deleteRecursively()
-                mkdirs()
-            }
-            val fullWav = File(workDir, "stripped_full_16k.wav")
-
-            onProgress("Decoding & resampling audio to 16 kHz mono…")
-            val pcmFloatChunks = ArrayList<Float>(16_000 * 30)
-            val maxSamples16k = ((maxDurationMs / 1000L) * targetRate).toInt()
-            val info = MediaCodec.BufferInfo()
-            var sawInputEos = false
-            var decodedFrames = 0L
             val resampleRatio = srcRate.toDouble() / targetRate.toDouble()
             var resamplePhase = 0.0
 
-            while (pcmFloatChunks.size < maxSamples16k) {
+            // Streaming buffers (constant low memory even for 2-3 hour movies!)
+            val frameBuf = FloatArray(frameSize)
+            var framePos = 0
+            var totalFrames16k = 0L
+
+            // Pre-roll ring buffer (4 frames = 80 ms) so word onsets aren't clipped
+            val preRollFrames = 4
+            val preRollRing = Array(preRollFrames) { FloatArray(frameSize) }
+            var preRollWriteIdx = 0
+            var preRollFilled = 0
+
+            // Online adaptive noise floor state
+            val warmupEnergies = ArrayList<Float>(120)
+            var noiseFloor = 0.012f
+            var peakRef = 0.08f
+            var calibrated = false
+
+            // Streaming VAD state
+            val maxHangoverFrames = 24 // ~480 ms inside a sentence
+            val minSpeechFrames = 20   // >= 400 ms
+            val maxSegFrames = 320     // <= 6.4s per cue for crisp dubbing
+            var inSpeech = false
+            var silenceRun = 0
+            var segStartFrame = 0L
+            val segSamples = FloatArray(maxSegFrames * frameSize)
+            var segWritePos = 0
+
+            data class RawSegMeta(
+                val index: Int,
+                val startMs: Long,
+                val endMs: Long,
+                val pitchHz: Float?,
+                val rms: Float,
+                val zcr: Float,
+                val file: File,
+            )
+            val rawSegments = mutableListOf<RawSegMeta>()
+
+            fun flushSegment(endFrameExclusive: Long) {
+                val segFrames = segWritePos / frameSize
+                if (segFrames >= minSpeechFrames && segWritePos >= targetRate / 3) {
+                    val slice = segSamples.copyOf(segWritePos)
+                    val idx = rawSegments.size
+                    val startMs = (segStartFrame * 20L).coerceAtLeast(0L)
+                    val endMs = (endFrameExclusive * 20L).coerceAtLeast(startMs + 400L)
+                    val rms = computeRms(slice)
+                    val zcr = computeZcr(slice)
+                    val pitch = pitchProfiler.estimateMedianPitchYin(slice, targetRate)
+                    val segFile = File(workDir, "seg_$idx.pcm")
+                    writeRawPcm16(segFile, slice)
+                    rawSegments.add(RawSegMeta(idx, startMs, endMs, pitch, rms, zcr, segFile))
+                }
+                segWritePos = 0
+                inSpeech = false
+                silenceRun = 0
+            }
+
+            fun onFullFrameReady(frameIndex: Long) {
+                var sumSq = 0.0
+                for (i in 0 until frameSize) {
+                    val s = frameBuf[i]
+                    sumSq += s * s
+                }
+                val energy = sqrt(sumSq / frameSize).toFloat()
+
+                if (!calibrated) {
+                    warmupEnergies.add(energy)
+                    if (warmupEnergies.size >= 100) {
+                        val sorted = warmupEnergies.sorted()
+                        noiseFloor = sorted[(sorted.size * 0.25f).toInt()].coerceIn(0.004f, 0.06f)
+                        peakRef = sorted[(sorted.size * 0.90f).toInt()].coerceAtLeast(0.04f)
+                        calibrated = true
+                    }
+                } else {
+                    if (!inSpeech) {
+                        noiseFloor = (noiseFloor * 0.992f + energy.coerceAtMost(noiseFloor * 2.5f) * 0.008f)
+                            .coerceIn(0.004f, 0.08f)
+                    }
+                    if (energy > peakRef) {
+                        peakRef = peakRef * 0.90f + energy * 0.10f
+                    } else {
+                        peakRef = (peakRef * 0.9995f).coerceAtLeast(noiseFloor * 3f).coerceAtLeast(0.035f)
+                    }
+                }
+
+                val threshold = (noiseFloor * 2.4f)
+                    .coerceAtLeast(0.014f)
+                    .coerceAtMost((peakRef * 0.34f).coerceAtLeast(0.02f))
+                val active = energy >= threshold
+
+                if (active) {
+                    if (!inSpeech) {
+                        inSpeech = true
+                        val preFramesToCopy = preRollFilled.coerceAtMost(preRollFrames)
+                        segStartFrame = (frameIndex - preFramesToCopy).coerceAtLeast(0L)
+                        segWritePos = 0
+                        val startRing = (preRollWriteIdx - preFramesToCopy + preRollFrames) % preRollFrames
+                        for (p in 0 until preFramesToCopy) {
+                            val ringFrame = preRollRing[(startRing + p) % preRollFrames]
+                            System.arraycopy(ringFrame, 0, segSamples, segWritePos, frameSize)
+                            segWritePos += frameSize
+                        }
+                    }
+                    if (segWritePos + frameSize <= segSamples.size) {
+                        System.arraycopy(frameBuf, 0, segSamples, segWritePos, frameSize)
+                        segWritePos += frameSize
+                    }
+                    silenceRun = 0
+                    if (segWritePos >= maxSegFrames * frameSize) {
+                        flushSegment(frameIndex + 1)
+                    }
+                } else if (inSpeech) {
+                    if (segWritePos + frameSize <= segSamples.size) {
+                        System.arraycopy(frameBuf, 0, segSamples, segWritePos, frameSize)
+                        segWritePos += frameSize
+                    }
+                    silenceRun++
+                    if (silenceRun >= maxHangoverFrames || segWritePos >= maxSegFrames * frameSize) {
+                        // Trim trailing silence down to ~120ms (6 frames)
+                        val trimFrames = (silenceRun - 6).coerceAtLeast(0)
+                        val trimmedSamples = (segWritePos - trimFrames * frameSize).coerceAtLeast(0)
+                        segWritePos = trimmedSamples
+                        flushSegment((frameIndex + 1 - trimFrames).coerceAtLeast(segStartFrame + 1))
+                    }
+                }
+
+                // Update pre-roll ring buffer
+                System.arraycopy(frameBuf, 0, preRollRing[preRollWriteIdx], 0, frameSize)
+                preRollWriteIdx = (preRollWriteIdx + 1) % preRollFrames
+                if (preRollFilled < preRollFrames) preRollFilled++
+            }
+
+            val info = MediaCodec.BufferInfo()
+            var sawInputEos = false
+            var lastProgressEmitMs = 0L
+            val maxTimeUs = if (maxDurationMs == Long.MAX_VALUE) Long.MAX_VALUE else maxDurationMs * 1000L
+
+            onProgress("Scanning full video audio track…")
+            while (true) {
+                coroutineContext.ensureActive()
                 if (!sawInputEos) {
                     val inputIndex = codec.dequeueInputBuffer(10_000L)
                     if (inputIndex >= 0) {
                         val buf = codec.getInputBuffer(inputIndex)
                         if (buf != null) {
                             val size = extractor.readSampleData(buf, 0)
-                            if (size < 0 || extractor.sampleTime > maxDurationMs * 1000L) {
+                            if (size < 0 || extractor.sampleTime > maxTimeUs) {
                                 codec.queueInputBuffer(inputIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                                 sawInputEos = true
                             } else {
@@ -118,107 +254,109 @@ class VideoAudioExtractor(
                         val shortBuf = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
                         val frameCount = shortBuf.remaining() / channels
                         var f = 0
-                        while (f < frameCount && pcmFloatChunks.size < maxSamples16k) {
+                        while (f < frameCount) {
                             if (resamplePhase <= 0.0) {
                                 var sum = 0f
                                 for (c in 0 until channels) {
                                     sum += shortBuf.get(f * channels + c) / 32768f
                                 }
-                                pcmFloatChunks.add(sum / channels)
+                                frameBuf[framePos++] = sum / channels
+                                if (framePos == frameSize) {
+                                    onFullFrameReady(totalFrames16k)
+                                    totalFrames16k++
+                                    framePos = 0
+                                }
                                 resamplePhase += resampleRatio
                             }
                             resamplePhase -= 1.0
                             f++
-                            decodedFrames++
                         }
                     }
                     codec.releaseOutputBuffer(outIndex, false)
+
+                    val nowMs = System.currentTimeMillis()
+                    if (nowMs - lastProgressEmitMs >= 1000L) {
+                        lastProgressEmitMs = nowMs
+                        val curMs = totalFrames16k * 20L
+                        val pct = if (trackDurationMs > 0L) {
+                            ((curMs * 100L) / trackDurationMs).coerceIn(0L, 99L)
+                        } else null
+                        val timeText = if (trackDurationMs > 0L) {
+                            "${formatShortHms(curMs)} / ${formatShortHms(trackDurationMs)} ($pct%)"
+                        } else {
+                            formatShortHms(curMs)
+                        }
+                        onProgress("Scanning $timeText • ${rawSegments.size} segments found…")
+                    }
+
                     if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
                 }
             }
 
-            if (pcmFloatChunks.size < targetRate / 2) {
+            if (inSpeech && segWritePos >= targetRate / 3) {
+                flushSegment(totalFrames16k)
+            }
+
+            val totalDurMs = (totalFrames16k * 20L).coerceAtLeast(trackDurationMs)
+            if (totalFrames16k < 25L) {
                 return@withContext VideoAudioStripResult(
                     null, targetRate, 0L, emptyList(), emptyMap(),
                     "Audio track was too short or empty to analyze.",
                 )
             }
-
-            val mono16k = pcmFloatChunks.toFloatArray()
-            val totalDurMs = (mono16k.size * 1000L) / targetRate
-            writeWavFile(fullWav, mono16k, targetRate)
-
-            onProgress("Detecting speech turns (VAD) & profiling YIN pitch…")
-            val rawRanges = detectSpeechSegments(mono16k, targetRate)
-            if (rawRanges.isEmpty()) {
+            if (rawSegments.isEmpty()) {
                 return@withContext VideoAudioStripResult(
-                    fullWav, targetRate, totalDurMs, emptyList(), emptyMap(),
-                    "Stripped ${totalDurMs / 1000}s of audio, but no clear spoken dialogue segments were detected.",
+                    null, targetRate, totalDurMs, emptyList(), emptyMap(),
+                    "Scanned ${formatShortHms(totalDurMs)} of audio, but no clear spoken dialogue segments were detected.",
                 )
             }
 
-            // Compute pitch & RMS for every detected speech segment
-            data class RawSeg(val startMs: Long, val endMs: Long, val pitch: Float?, val rms: Float, val slice: FloatArray)
-            val measured = rawRanges.take(40).mapNotNull { (startSample, endSample) ->
-                val slice = mono16k.copyOfRange(startSample, endSample)
-                if (slice.size < targetRate / 3) return@mapNotNull null
-                val startMs = (startSample * 1000L) / targetRate
-                val endMs = (endSample * 1000L) / targetRate
-                val rms = computeRms(slice)
-                val pitch = pitchProfiler.estimateMedianPitchYin(slice, targetRate)
-                RawSeg(startMs, endMs, pitch, rms, slice)
+            onProgress("Clustering ${rawSegments.size} segments into distinct speaker voices…")
+            val clusterSamples = rawSegments.mapNotNull { seg ->
+                val pitch = seg.pitchHz ?: return@mapNotNull null
+                VoiceClusterer.Sample(
+                    id = seg.index.toLong(),
+                    startMs = seg.startMs,
+                    endMs = seg.endMs,
+                    pitchHz = pitch,
+                    rmsEnergy = seg.rms,
+                    zcr = seg.zcr,
+                )
             }
+            val clustered = VoiceClusterer.cluster(
+                samples = clusterSamples,
+                labelPrefix = "Voice",
+                maxClusters = 8,
+            )
 
-            // Auto-cluster voices into distinct speakers by fundamental frequency (pitch Hz)
-            val voicedPitches = measured.mapNotNull { it.pitch }.sorted()
-            val pitchThreshold = if (voicedPitches.size >= 4 && (voicedPitches.last() - voicedPitches.first()) > 42f) {
-                val p25 = voicedPitches[voicedPitches.size / 4]
-                val p75 = voicedPitches[(voicedPitches.size * 3) / 4]
-                if ((p75 - p25) > 28f) (p25 + p75) / 2f else null
-            } else null
-
-            val segments = mutableListOf<StrippedSpeechSegment>()
-            val speakerBuckets = mutableMapOf<String, MutableList<Float>>()
-
-            measured.forEachIndexed { idx, seg ->
-                val label = when {
-                    pitchThreshold == null -> "Voice 1"
-                    seg.pitch == null -> "Voice 1"
-                    seg.pitch >= pitchThreshold -> "Voice 2 (High)"
-                    else -> "Voice 1 (Low)"
-                }
-                if (seg.pitch != null) {
-                    speakerBuckets.getOrPut(label) { mutableListOf() }.add(seg.pitch)
-                }
-                val segFile = File(workDir, "seg_${idx}.pcm")
-                writeRawPcm16(segFile, seg.slice)
-                segments.add(
-                    StrippedSpeechSegment(
-                        index = idx,
-                        startMs = seg.startMs,
-                        endMs = seg.endMs,
-                        speakerLabel = label,
-                        pitchHz = seg.pitch,
-                        rmsEnergy = seg.rms,
-                        pcm16kFile = segFile,
-                    )
+            // Propagate nearest voiced cluster to any unvoiced short segments
+            var lastKnownLabel = clustered.clusters.firstOrNull()?.label ?: "Voice 1"
+            val segments = rawSegments.map { seg ->
+                val label = clustered.labelBySampleId[seg.index.toLong()] ?: lastKnownLabel
+                lastKnownLabel = label
+                StrippedSpeechSegment(
+                    index = seg.index,
+                    startMs = seg.startMs,
+                    endMs = seg.endMs,
+                    speakerLabel = label,
+                    pitchHz = seg.pitchHz,
+                    rmsEnergy = seg.rms,
+                    pcm16kFile = seg.file,
                 )
             }
 
-            val speakerMedians = speakerBuckets.mapValues { (_, list) ->
-                val sorted = list.sorted()
-                sorted[sorted.size / 2]
-            }
+            val speakerMedians = clustered.clusters.associate { it.label to it.medianPitchHz }
 
             VideoAudioStripResult(
-                fullWavFile = fullWav,
+                fullWavFile = null,
                 sampleRate = targetRate,
                 totalDurationMs = totalDurMs,
                 segments = segments,
                 speakerPitchesHz = speakerMedians,
-                message = "Stripped ${totalDurMs / 1000}s audio → found ${segments.size} speech segments across ${speakerMedians.size.coerceAtLeast(1)} speaker voice(s).",
+                message = "Scanned ${formatShortHms(totalDurMs)} → found ${segments.size} speech segments across ${speakerMedians.size.coerceAtLeast(1)} distinct voice(s).",
             )
         } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException) throw t
             VideoAudioStripResult(
                 fullWavFile = null,
                 sampleRate = targetRate,
@@ -234,66 +372,10 @@ class VideoAudioExtractor(
         }
     }
 
-    /**
-     * Adaptive energy + silence-hangover Voice Activity Detection (VAD).
-     */
-    private fun detectSpeechSegments(samples: FloatArray, sampleRate: Int): List<Pair<Int, Int>> {
-        val frameSize = sampleRate / 50 // 20 ms
-        val frameCount = samples.size / frameSize
-        if (frameCount < 10) return emptyList()
-
-        val energies = FloatArray(frameCount)
-        for (i in 0 until frameCount) {
-            val start = i * frameSize
-            var sumSq = 0.0
-            for (j in 0 until frameSize) {
-                val s = samples[start + j]
-                sumSq += s * s
-            }
-            energies[i] = sqrt(sumSq / frameSize).toFloat()
+    fun cleanupTempFiles() {
+        runCatching {
+            File(context.cacheDir, "voxdub_strip").deleteRecursively()
         }
-
-        val sorted = energies.copyOf().also { it.sort() }
-        val noiseFloor = sorted[(sorted.size * 0.2f).toInt().coerceIn(0, sorted.lastIndex)]
-        val peak = sorted[(sorted.size * 0.92f).toInt().coerceIn(0, sorted.lastIndex)]
-        val threshold = (noiseFloor * 2.4f).coerceAtLeast(0.015f).coerceAtMost((peak * 0.35f).coerceAtLeast(0.02f))
-
-        val ranges = mutableListOf<Pair<Int, Int>>()
-        var inSpeech = false
-        var speechStart = 0
-        var silenceRun = 0
-        val maxHangoverFrames = 24 // ~480 ms pause tolerance inside a sentence
-        val minSpeechFrames = 20 // >= 400 ms
-        val maxSegFrames = 320 // <= 6.4s so TTS & translation feel crisp
-
-        for (i in 0 until frameCount) {
-            val active = energies[i] >= threshold
-            if (active) {
-                if (!inSpeech) {
-                    inSpeech = true
-                    speechStart = (i - 4).coerceAtLeast(0) // slight pre-roll
-                }
-                silenceRun = 0
-                if (i - speechStart >= maxSegFrames) {
-                    ranges.add((speechStart * frameSize) to (i * frameSize))
-                    inSpeech = false
-                }
-            } else if (inSpeech) {
-                silenceRun++
-                if (silenceRun >= maxHangoverFrames) {
-                    val speechEnd = (i - silenceRun + 6).coerceAtMost(frameCount)
-                    if (speechEnd - speechStart >= minSpeechFrames) {
-                        ranges.add((speechStart * frameSize) to (speechEnd * frameSize))
-                    }
-                    inSpeech = false
-                    silenceRun = 0
-                }
-            }
-        }
-        if (inSpeech && frameCount - speechStart >= minSpeechFrames) {
-            ranges.add((speechStart * frameSize) to (frameCount * frameSize))
-        }
-        return ranges
     }
 
     private fun computeRms(samples: FloatArray): Float {
@@ -301,6 +383,17 @@ class VideoAudioExtractor(
         var sumSq = 0.0
         for (s in samples) sumSq += s * s
         return sqrt(sumSq / samples.size).toFloat()
+    }
+
+    private fun computeZcr(samples: FloatArray): Float {
+        if (samples.size < 2) return 0f
+        var crossings = 0
+        for (i in 1 until samples.size) {
+            if ((samples[i] >= 0f && samples[i - 1] < 0f) || (samples[i] < 0f && samples[i - 1] >= 0f)) {
+                crossings++
+            }
+        }
+        return crossings.toFloat() / (samples.size - 1).toFloat()
     }
 
     private fun writeRawPcm16(outFile: File, samples: FloatArray) {
@@ -313,36 +406,15 @@ class VideoAudioExtractor(
         FileOutputStream(outFile).use { it.write(bytes) }
     }
 
-    private fun writeWavFile(outFile: File, samples: FloatArray, sampleRate: Int) {
-        val dataBytes = samples.size * 2
-        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
-            put("RIFF".toByteArray(Charsets.US_ASCII))
-            putInt(36 + dataBytes)
-            put("WAVE".toByteArray(Charsets.US_ASCII))
-            put("fmt ".toByteArray(Charsets.US_ASCII))
-            putInt(16) // PCM chunk size
-            putShort(1) // AudioFormat PCM
-            putShort(1) // Mono
-            putInt(sampleRate)
-            putInt(sampleRate * 2) // ByteRate
-            putShort(2) // BlockAlign
-            putShort(16) // BitsPerSample
-            put("data".toByteArray(Charsets.US_ASCII))
-            putInt(dataBytes)
-        }
-        FileOutputStream(outFile).use { out ->
-            out.write(header.array())
-            val buf = ByteBuffer.allocate(4096).order(ByteOrder.LITTLE_ENDIAN)
-            for (s in samples) {
-                if (buf.remaining() < 2) {
-                    out.write(buf.array(), 0, buf.position())
-                    buf.clear()
-                }
-                buf.putShort((s.coerceIn(-1f, 1f) * 32767f).toInt().toShort())
-            }
-            if (buf.position() > 0) {
-                out.write(buf.array(), 0, buf.position())
-            }
+    private fun formatShortHms(ms: Long): String {
+        val totalSec = (ms / 1000L).coerceAtLeast(0L)
+        val h = totalSec / 3600L
+        val m = (totalSec % 3600L) / 60L
+        val s = totalSec % 60L
+        return if (h > 0L) {
+            String.format(Locale.US, "%d:%02d:%02d", h, m, s)
+        } else {
+            String.format(Locale.US, "%02d:%02d", m, s)
         }
     }
 }

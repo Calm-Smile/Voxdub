@@ -23,12 +23,19 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+
+data class SttSegmentResult(
+    val text: String?,
+    val errorCode: Int? = null,
+    val errorMessage: String? = null,
+)
 
 data class TranslationLanguage(
     val code: String,
@@ -192,41 +199,96 @@ class OfflineVoiceTranslator(private val context: Context) {
 
     /**
      * Direct stripped-audio transcription using Android 13+ (API 33+) SpeechRecognizer.EXTRA_AUDIO_SOURCE.
-     * Feeds a 16 kHz mono 16-bit PCM file directly without needing the microphone.
-     * Returns null gracefully on Android < 13 or when no offline speech pack is installed.
+     * Tries the on-device recognizer first, falls back once to the standard recognizer with
+     * EXTRA_PREFER_OFFLINE, retries on BUSY/TOO_MANY_REQUESTS, and reports exact error diagnostics.
      */
+    suspend fun transcribeStrippedPcmSegmentDetailed(
+        pcm16kFile: File,
+        sourceCode: String,
+    ): SttSegmentResult {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            return SttSegmentResult(null, -1, "Direct audio file transcription requires Android 13 or newer.")
+        }
+        if (!pcm16kFile.exists() || pcm16kFile.length() < 1600L) {
+            return SttSegmentResult(null, null, null)
+        }
+        val onDeviceOk = runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext) }.getOrDefault(false)
+        val standardOk = runCatching { SpeechRecognizer.isRecognitionAvailable(appContext) }.getOrDefault(false)
+        if (!onDeviceOk && !standardOk) {
+            return SttSegmentResult(null, -2, "No Speech Recognition service is installed on this device.")
+        }
+
+        val firstTry = runSinglePcmRecognition(pcm16kFile, sourceCode, preferOnDeviceClass = onDeviceOk)
+        if (!firstTry.text.isNullOrBlank()) return firstTry
+
+        // Retry once with short backoff if recognizer was briefly busy / rate-limited
+        if (firstTry.errorCode == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
+            firstTry.errorCode == SpeechRecognizer.ERROR_TOO_MANY_REQUESTS
+        ) {
+            delay(500L)
+            val retry = runSinglePcmRecognition(pcm16kFile, sourceCode, preferOnDeviceClass = onDeviceOk)
+            if (!retry.text.isNullOrBlank()) return retry
+        }
+
+        // If on-device recognizer missed language pack / disconnected, try standard service once
+        if (onDeviceOk && standardOk && (
+                firstTry.errorCode == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ||
+                    firstTry.errorCode == SpeechRecognizer.ERROR_SERVER_DISCONNECTED ||
+                    firstTry.errorCode == SpeechRecognizer.ERROR_CLIENT
+                )
+        ) {
+            delay(180L)
+            val fallback = runSinglePcmRecognition(pcm16kFile, sourceCode, preferOnDeviceClass = false)
+            if (!fallback.text.isNullOrBlank()) return fallback
+            return fallback
+        }
+        return firstTry
+    }
+
     suspend fun transcribeStrippedPcmSegment(
         pcm16kFile: File,
         sourceCode: String,
-    ): String? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
-        if (!pcm16kFile.exists() || pcm16kFile.length() < 1600L) return null
-        if (!SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext)) return null
+    ): String? = transcribeStrippedPcmSegmentDetailed(pcm16kFile, sourceCode).text
 
-        return withTimeoutOrNull(12_000L) {
+    private suspend fun runSinglePcmRecognition(
+        pcm16kFile: File,
+        sourceCode: String,
+        preferOnDeviceClass: Boolean,
+    ): SttSegmentResult {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            return SttSegmentResult(null, -1, "Requires Android 13+.")
+        }
+        val result = withTimeoutOrNull(14_000L) {
             withContext(Dispatchers.Main) {
                 suspendCancellableCoroutine { cont ->
                     val pfd = runCatching {
                         ParcelFileDescriptor.open(pcm16kFile, ParcelFileDescriptor.MODE_READ_ONLY)
                     }.getOrNull()
                     if (pfd == null) {
-                        cont.resume(null)
+                        cont.resume(SttSegmentResult(null, -3, "Could not open audio segment file."))
                         return@suspendCancellableCoroutine
                     }
 
                     val recognizer = runCatching {
-                        SpeechRecognizer.createOnDeviceSpeechRecognizer(appContext)
+                        if (preferOnDeviceClass) {
+                            SpeechRecognizer.createOnDeviceSpeechRecognizer(appContext)
+                        } else {
+                            SpeechRecognizer.createSpeechRecognizer(appContext)
+                        }
                     }.getOrNull()
                     if (recognizer == null) {
                         runCatching { pfd.close() }
-                        cont.resume(null)
+                        cont.resume(SttSegmentResult(null, -4, "Could not create SpeechRecognizer instance."))
                         return@suspendCancellableCoroutine
                     }
 
-                    fun finish(result: String?) {
+                    var finished = false
+                    fun finish(res: SttSegmentResult) {
+                        if (finished) return
+                        finished = true
                         runCatching { recognizer.destroy() }
                         runCatching { pfd.close() }
-                        if (cont.isActive) cont.resume(result)
+                        if (cont.isActive) cont.resume(res)
                     }
 
                     recognizer.setRecognitionListener(object : RecognitionListener {
@@ -236,11 +298,11 @@ class OfflineVoiceTranslator(private val context: Context) {
                         override fun onBufferReceived(buffer: ByteArray?) = Unit
                         override fun onEndOfSpeech() = Unit
                         override fun onError(error: Int) {
-                            finish(null)
+                            finish(SttSegmentResult(null, error, errorName(error)))
                         }
                         override fun onResults(results: Bundle?) {
                             val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim()
-                            finish(text?.takeIf { it.isNotBlank() })
+                            finish(SttSegmentResult(text?.takeIf { it.isNotBlank() }, null, null))
                         }
                         override fun onPartialResults(partialResults: Bundle?) = Unit
                         override fun onEvent(eventType: Int, params: Bundle?) = Unit
@@ -249,25 +311,31 @@ class OfflineVoiceTranslator(private val context: Context) {
                     val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                         putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                         putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTagFor(sourceCode))
-                        putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                        putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, preferOnDeviceClass)
                         putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, pfd)
                         putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
                         putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
                         putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, 16_000)
                     }
                     cont.invokeOnCancellation {
+                        finished = true
                         runCatching { recognizer.destroy() }
                         runCatching { pfd.close() }
                     }
-                    runCatching { recognizer.startListening(intent) }.onFailure { finish(null) }
+                    runCatching { recognizer.startListening(intent) }.onFailure {
+                        finish(SttSegmentResult(null, -5, it.localizedMessage ?: "startListening failed"))
+                    }
                 }
             }
         }
+        return result ?: SttSegmentResult(null, SpeechRecognizer.ERROR_NETWORK_TIMEOUT, "Speech recognition timed out")
     }
 
     fun supportsDirectFileTranscription(): Boolean {
-        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext) }.getOrDefault(false)
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && (
+            runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext) }.getOrDefault(false) ||
+                runCatching { SpeechRecognizer.isRecognitionAvailable(appContext) }.getOrDefault(false)
+            )
     }
 
     fun updateStripProgress(isStripping: Boolean, progressText: String? = null, wavPath: String? = null, segmentCount: Int? = null) {
@@ -470,6 +538,9 @@ class OfflineVoiceTranslator(private val context: Context) {
         SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech detected"
         SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED -> "Language not supported"
         SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> "Offline speech pack missing"
+        SpeechRecognizer.ERROR_TOO_MANY_REQUESTS -> "Too many requests (rate limited)"
+        SpeechRecognizer.ERROR_SERVER_DISCONNECTED -> "Speech service disconnected"
+        SpeechRecognizer.ERROR_CANNOT_CHECK_SUPPORT -> "Speech service cannot check language support"
         else -> "Error $code"
     }
 
