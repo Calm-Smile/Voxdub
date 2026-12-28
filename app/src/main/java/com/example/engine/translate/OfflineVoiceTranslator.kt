@@ -2,7 +2,12 @@ package com.example.engine.translate
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioFormat
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -14,10 +19,14 @@ import com.google.mlkit.nl.translate.TranslateRemoteModel
 import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.Translator
 import com.google.mlkit.nl.translate.TranslatorOptions
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -29,6 +38,10 @@ data class TranslationLanguage(
 
 data class TranslatorState(
     val isListening: Boolean = false,
+    val isStrippingAudio: Boolean = false,
+    val stripProgressText: String? = null,
+    val strippedWavPath: String? = null,
+    val strippedSegmentCount: Int = 0,
     val liveSourceText: String = "",
     val liveTranslatedText: String = "",
     val estimatedPitchMultiplier: Float = 1.0f,
@@ -56,17 +69,20 @@ val SUPPORTED_TRANSLATION_LANGUAGES = listOf(
 )
 
 /**
- * Fully offline-capable voice translation engine combining Android SpeechRecognizer
- * (preferring offline packs, measuring live vocal RMS energy/cadence to match speaker tone)
- * with ML Kit On-Device Translation packs.
+ * Offline voice translation engine:
+ * 1) Android 13+ direct PCM file transcription (EXTRA_AUDIO_SOURCE) on stripped video audio segments.
+ * 2) Live microphone listening mode with proper retry backoff & real error diagnostics (no silent loops).
+ * 3) ML Kit On-Device Translation packs cached locally for 100% offline translation.
  */
 class OfflineVoiceTranslator(private val context: Context) {
     private val appContext = context.applicationContext
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val modelManager: RemoteModelManager by lazy { RemoteModelManager.getInstance() }
     private var speechRecognizer: SpeechRecognizer? = null
     private var activeTranslator: Translator? = null
     private var activePair: Pair<String, String>? = null
     private var keepListening = false
+    private var consecutiveErrors = 0
     private val rmsSamples = ArrayDeque<Float>()
     private var utteranceStartMs = 0L
 
@@ -104,7 +120,7 @@ class OfflineVoiceTranslator(private val context: Context) {
         } catch (t: Throwable) {
             _state.value = _state.value.copy(
                 downloadingLanguages = _state.value.downloadingLanguages - mlCode,
-                statusMessage = "Pack download failed: ${t.localizedMessage ?: "check connection once to cache offline"}",
+                statusMessage = "Pack download failed: ${t.localizedMessage ?: "connect once to cache pack offline"}",
             )
             false
         }
@@ -137,7 +153,6 @@ class OfflineVoiceTranslator(private val context: Context) {
         }
 
         return try {
-            // Will succeed instantly offline when models are already downloaded.
             translator.downloadModelIfNeeded(DownloadConditions.Builder().build()).awaitTask()
             refreshDownloadedModels()
             translator.translate(text).awaitTask()
@@ -149,38 +164,135 @@ class OfflineVoiceTranslator(private val context: Context) {
         }
     }
 
+    /**
+     * Direct stripped-audio transcription using Android 13+ (API 33+) SpeechRecognizer.EXTRA_AUDIO_SOURCE.
+     * Feeds a 16 kHz mono 16-bit PCM file directly without needing the microphone.
+     * Returns null gracefully on Android < 13 or when no offline speech pack is installed.
+     */
+    suspend fun transcribeStrippedPcmSegment(
+        pcm16kFile: File,
+        sourceCode: String,
+    ): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
+        if (!pcm16kFile.exists() || pcm16kFile.length() < 1600L) return null
+        if (!SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext)) return null
+
+        return withTimeoutOrNull(12_000L) {
+            withContext(Dispatchers.Main) {
+                suspendCancellableCoroutine { cont ->
+                    val pfd = runCatching {
+                        ParcelFileDescriptor.open(pcm16kFile, ParcelFileDescriptor.MODE_READ_ONLY)
+                    }.getOrNull()
+                    if (pfd == null) {
+                        cont.resume(null)
+                        return@suspendCancellableCoroutine
+                    }
+
+                    val recognizer = runCatching {
+                        SpeechRecognizer.createOnDeviceSpeechRecognizer(appContext)
+                    }.getOrNull()
+                    if (recognizer == null) {
+                        runCatching { pfd.close() }
+                        cont.resume(null)
+                        return@suspendCancellableCoroutine
+                    }
+
+                    fun finish(result: String?) {
+                        runCatching { recognizer.destroy() }
+                        runCatching { pfd.close() }
+                        if (cont.isActive) cont.resume(result)
+                    }
+
+                    recognizer.setRecognitionListener(object : RecognitionListener {
+                        override fun onReadyForSpeech(params: Bundle?) = Unit
+                        override fun onBeginningOfSpeech() = Unit
+                        override fun onRmsChanged(rmsdB: Float) = Unit
+                        override fun onBufferReceived(buffer: ByteArray?) = Unit
+                        override fun onEndOfSpeech() = Unit
+                        override fun onError(error: Int) {
+                            finish(null)
+                        }
+                        override fun onResults(results: Bundle?) {
+                            val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim()
+                            finish(text?.takeIf { it.isNotBlank() })
+                        }
+                        override fun onPartialResults(partialResults: Bundle?) = Unit
+                        override fun onEvent(eventType: Int, params: Bundle?) = Unit
+                    })
+
+                    val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTagFor(sourceCode))
+                        putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                        putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, pfd)
+                        putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
+                        putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
+                        putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, 16_000)
+                    }
+                    cont.invokeOnCancellation {
+                        runCatching { recognizer.destroy() }
+                        runCatching { pfd.close() }
+                    }
+                    runCatching { recognizer.startListening(intent) }.onFailure { finish(null) }
+                }
+            }
+        }
+    }
+
+    fun supportsDirectFileTranscription(): Boolean {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext) }.getOrDefault(false)
+    }
+
+    fun updateStripProgress(isStripping: Boolean, progressText: String? = null, wavPath: String? = null, segmentCount: Int? = null) {
+        _state.value = _state.value.copy(
+            isStrippingAudio = isStripping,
+            stripProgressText = progressText,
+            strippedWavPath = wavPath ?: _state.value.strippedWavPath,
+            strippedSegmentCount = segmentCount ?: _state.value.strippedSegmentCount,
+            statusMessage = progressText ?: _state.value.statusMessage,
+        )
+    }
+
     fun startLiveListening(
         sourceCode: String,
         onFinalUtterance: (text: String, estimatedPitch: Float, estimatedRate: Float) -> Unit,
     ) {
-        if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
+        if (!runCatching { SpeechRecognizer.isRecognitionAvailable(appContext) }.getOrDefault(false)) {
             _state.value = _state.value.copy(
                 speechAvailable = false,
                 isListening = false,
-                statusMessage = "On-device speech recognition is unavailable on this device.",
+                statusMessage = "Speech recognition service unavailable. Use 'Strip & Analyze Video Audio' instead.",
             )
             return
         }
         keepListening = true
+        consecutiveErrors = 0
         _state.value = _state.value.copy(
             isListening = true,
-            statusMessage = "Listening (${languageDisplayName(sourceCode)}, offline preferred)…",
+            statusMessage = "Listening (${languageDisplayName(sourceCode)})… speak clearly or play video aloud.",
         )
-        launchRecognizerSession(sourceCode, onFinalUtterance)
+        mainHandler.post { launchRecognizerSession(sourceCode, onFinalUtterance) }
     }
 
     private fun launchRecognizerSession(
         sourceCode: String,
         onFinalUtterance: (text: String, estimatedPitch: Float, estimatedRate: Float) -> Unit,
     ) {
+        if (!keepListening) return
         runCatching { speechRecognizer?.destroy() }
-        val recognizer = SpeechRecognizer.createSpeechRecognizer(appContext)
+        val recognizer = runCatching { SpeechRecognizer.createSpeechRecognizer(appContext) }.getOrNull()
+        if (recognizer == null) {
+            stopLiveListening("Could not initialize speech recognizer on this device.")
+            return
+        }
         speechRecognizer = recognizer
 
         recognizer.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
                 rmsSamples.clear()
                 utteranceStartMs = System.currentTimeMillis()
+                consecutiveErrors = 0
             }
 
             override fun onBeginningOfSpeech() {
@@ -194,27 +306,48 @@ class OfflineVoiceTranslator(private val context: Context) {
             }
 
             override fun onBufferReceived(buffer: ByteArray?) = Unit
-
             override fun onEndOfSpeech() = Unit
 
             override fun onError(error: Int) {
-                if (keepListening && error != SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
-                    _state.value = _state.value.copy(
-                        statusMessage = if (error == SpeechRecognizer.ERROR_NO_MATCH) "Waiting for speech…" else "Re-listening…",
-                    )
-                    launchRecognizerSession(sourceCode, onFinalUtterance)
-                } else {
-                    stopLiveListening()
+                if (!keepListening) return
+                // Fatal errors: stop cleanly and explain why instead of infinite silent loop!
+                when (error) {
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                        stopLiveListening("Microphone permission denied.")
+                        return
+                    }
+                    SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+                    SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> {
+                        stopLiveListening("Offline speech pack for ${languageDisplayName(sourceCode)} is not installed. Download it in Android Speech Settings.")
+                        return
+                    }
+                    SpeechRecognizer.ERROR_CLIENT,
+                    SpeechRecognizer.ERROR_AUDIO -> {
+                        stopLiveListening("Audio input error (${errorName(error)}). Close other mic apps or try Strip Video Audio.")
+                        return
+                    }
                 }
+                consecutiveErrors++
+                if (consecutiveErrors >= 5) {
+                    stopLiveListening("Stopped listening after repeated errors: ${errorName(error)}.")
+                    return
+                }
+                val delayMs = if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                    500L
+                } else {
+                    1_200L * consecutiveErrors
+                }
+                _state.value = _state.value.copy(statusMessage = "${errorName(error)} — retrying…")
+                mainHandler.postDelayed({ launchRecognizerSession(sourceCode, onFinalUtterance) }, delayMs)
             }
 
             override fun onResults(results: Bundle?) {
+                consecutiveErrors = 0
                 val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty().trim()
                 if (spoken.isNotBlank()) {
                     val elapsedSec = ((System.currentTimeMillis() - utteranceStartMs).coerceAtLeast(500L)) / 1000f
                     val charsPerSec = spoken.length / elapsedSec
                     val avgRms = if (rmsSamples.isNotEmpty()) rmsSamples.average().toFloat() else 4f
-                    // Map vocal loudness and speaking cadence into a responsive tone-matched TTS estimate
                     val estPitch = when {
                         avgRms > 7.5f -> 1.12f
                         avgRms < 2.2f -> 0.86f
@@ -229,7 +362,7 @@ class OfflineVoiceTranslator(private val context: Context) {
                     onFinalUtterance(spoken, estPitch, estRate)
                 }
                 if (keepListening) {
-                    launchRecognizerSession(sourceCode, onFinalUtterance)
+                    mainHandler.postDelayed({ launchRecognizerSession(sourceCode, onFinalUtterance) }, 350L)
                 }
             }
 
@@ -243,40 +376,34 @@ class OfflineVoiceTranslator(private val context: Context) {
             override fun onEvent(eventType: Int, params: Bundle?) = Unit
         })
 
-        val localeTag = when (sourceCode) {
-            "ar" -> "ar-SA"
-            "en" -> "en-US"
-            "es" -> "es-ES"
-            "fr" -> "fr-FR"
-            "de" -> "de-DE"
-            "tr" -> "tr-TR"
-            "ur" -> "ur-PK"
-            "hi" -> "hi-IN"
-            "ru" -> "ru-RU"
-            "ja" -> "ja-JP"
-            "ko" -> "ko-KR"
-            "zh" -> "zh-CN"
-            else -> sourceCode
-        }
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTagFor(sourceCode))
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
         }
-        runCatching { recognizer.startListening(intent) }
+        runCatching { recognizer.startListening(intent) }.onFailure {
+            stopLiveListening("Could not start microphone listener: ${it.localizedMessage}")
+        }
     }
 
     fun updateLiveTranslated(text: String) {
         _state.value = _state.value.copy(liveTranslatedText = text)
     }
 
-    fun stopLiveListening() {
+    fun stopLiveListening(message: String? = null) {
         keepListening = false
-        runCatching { speechRecognizer?.stopListening() }
-        runCatching { speechRecognizer?.destroy() }
-        speechRecognizer = null
-        _state.value = _state.value.copy(isListening = false, liveRmsDb = 0f, statusMessage = null)
+        mainHandler.removeCallbacksAndMessages(null)
+        mainHandler.post {
+            runCatching { speechRecognizer?.stopListening() }
+            runCatching { speechRecognizer?.destroy() }
+            speechRecognizer = null
+        }
+        _state.value = _state.value.copy(
+            isListening = false,
+            liveRmsDb = 0f,
+            statusMessage = message,
+        )
     }
 
     fun close() {
@@ -287,6 +414,37 @@ class OfflineVoiceTranslator(private val context: Context) {
 
     fun languageDisplayName(code: String): String {
         return SUPPORTED_TRANSLATION_LANGUAGES.firstOrNull { it.code.equals(code, true) }?.name ?: code.uppercase()
+    }
+
+    private fun localeTagFor(code: String): String = when (code) {
+        "ar" -> "ar-SA"
+        "en" -> "en-US"
+        "es" -> "es-ES"
+        "fr" -> "fr-FR"
+        "de" -> "de-DE"
+        "tr" -> "tr-TR"
+        "ur" -> "ur-PK"
+        "hi" -> "hi-IN"
+        "ru" -> "ru-RU"
+        "ja" -> "ja-JP"
+        "ko" -> "ko-KR"
+        "zh" -> "zh-CN"
+        else -> code
+    }
+
+    private fun errorName(code: Int): String = when (code) {
+        SpeechRecognizer.ERROR_AUDIO -> "Audio recording error"
+        SpeechRecognizer.ERROR_CLIENT -> "Client error"
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Mic permission required"
+        SpeechRecognizer.ERROR_NETWORK -> "Network error"
+        SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network timeout"
+        SpeechRecognizer.ERROR_NO_MATCH -> "No speech heard"
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Recognizer busy"
+        SpeechRecognizer.ERROR_SERVER -> "Speech engine error"
+        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech detected"
+        SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED -> "Language not supported"
+        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> "Offline speech pack missing"
+        else -> "Error $code"
     }
 
     private suspend fun <T> Task<T>.awaitTask(): T = suspendCancellableCoroutine { cont ->

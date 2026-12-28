@@ -173,13 +173,16 @@ class VoxDubRepository(
         projectId
     }
 
-    suspend fun analyzeProjectPitch(projectId: Long): PitchAnalysisSummary = withContext(Dispatchers.IO) {
+    suspend fun analyzeProjectPitch(
+        projectId: Long,
+        availableVoices: List<com.example.engine.audio.TtsVoiceInfo> = emptyList(),
+    ): PitchAnalysisSummary = withContext(Dispatchers.IO) {
         val project = dao.getProjectById(projectId) ?: return@withContext PitchAnalysisSummary(
             emptyList(), emptyList(), 0, "Project not found."
         )
         val cues = dao.getCuesForProject(projectId)
         val speakers = dao.getSpeakersForProject(projectId)
-        val summary = pitchProfiler.analyzeVideoCues(project.uriString, cues, speakers)
+        val summary = pitchProfiler.analyzeVideoCues(project.uriString, cues, speakers, availableVoices)
         summary.cueResults.forEach { res ->
             dao.updateCueAudioMetrics(res.cueId, res.pitchHz, res.rmsEnergy)
         }
@@ -190,6 +193,86 @@ class VoxDubRepository(
             dao.updateProject(project.copy(pitchAnalyzed = true))
         }
         summary
+    }
+
+    suspend fun saveStrippedTranscript(
+        projectId: Long,
+        segments: List<com.example.engine.audio.StrippedSpeechSegment>,
+        speakerPitchesHz: Map<String, Float>,
+        cueTexts: List<String>,
+        languageCode: String,
+        preserveHarakat: Boolean,
+    ): Int = withContext(Dispatchers.IO) {
+        val uniqueLabels = segments.map { it.speakerLabel }.distinct()
+        val speakers = uniqueLabels.mapIndexed { idx, label ->
+            val pitchHz = speakerPitchesHz[label]
+            val wantsHigh = (pitchHz ?: 150f) >= 175f
+            val baseHz = if (wantsHigh) 195f else 135f
+            val pitchMult = if (pitchHz != null) (pitchHz / baseHz).coerceIn(0.68f, 1.42f) else 1.0f
+            val tone = when {
+                pitchHz == null -> com.example.engine.subtitle.TonePreset.BALANCED
+                pitchHz < 125f -> com.example.engine.subtitle.TonePreset.DEEP_CALM
+                pitchHz < 150f -> com.example.engine.subtitle.TonePreset.WARM_NARRATOR
+                pitchHz > 205f -> com.example.engine.subtitle.TonePreset.BRIGHT_CLEAR
+                else -> com.example.engine.subtitle.TonePreset.EXPRESSIVE
+            }
+            SpeakerProfileEntity(
+                projectId = projectId,
+                label = label,
+                colorHex = com.example.ui.theme.SpeakerColorsHex[idx % com.example.ui.theme.SpeakerColorsHex.size],
+                pitchMultiplier = ((pitchMult * 50f).toInt() / 50f),
+                rateMultiplier = tone.rateBias,
+                tonePreset = tone.name,
+                estimatedPitchHz = pitchHz,
+                cueCount = segments.count { it.speakerLabel == label },
+            )
+        }
+        val cues = segments.mapIndexed { idx, seg ->
+            val raw = cueTexts.getOrElse(idx) { "" }.ifBlank {
+                "Segment ${idx + 1} (${seg.speakerLabel})"
+            }
+            val cleaned = com.example.engine.subtitle.ArabicTextUtils.cleanSubtitleText(raw, preserveHarakat)
+            SubtitleCueEntity(
+                projectId = projectId,
+                cueIndex = idx,
+                startMs = seg.startMs,
+                endMs = seg.endMs,
+                text = cleaned,
+                rawText = raw,
+                speakerLabel = seg.speakerLabel,
+                languageCode = languageCode,
+                isRtl = com.example.engine.subtitle.ArabicTextUtils.isMostlyRtl(cleaned),
+                hasHarakat = com.example.engine.subtitle.ArabicTextUtils.containsHarakat(cleaned),
+                detectedPitchHz = seg.pitchHz,
+                detectedEnergy = seg.rmsEnergy,
+            )
+        }
+        dao.replaceProjectTranscript(
+            projectId = projectId,
+            cues = cues,
+            speakers = speakers,
+            subtitleUri = null,
+            format = "AUDIO",
+            languageCode = languageCode,
+            hasHarakat = cues.any { it.hasHarakat },
+        )
+        val project = dao.getProjectById(projectId)
+        if (project != null) {
+            dao.updateProject(project.copy(pitchAnalyzed = true))
+        }
+        cues.size
+    }
+
+    suspend fun updateCueText(cueId: Long, newText: String, languageCode: String, preserveHarakat: Boolean) = withContext(Dispatchers.IO) {
+        val cleaned = com.example.engine.subtitle.ArabicTextUtils.cleanSubtitleText(newText, preserveHarakat)
+        val detectedLang = if (cleaned.isNotBlank()) com.example.engine.subtitle.ArabicTextUtils.detectLanguageCode(cleaned) else languageCode
+        dao.updateCueText(
+            cueId = cueId,
+            text = cleaned,
+            languageCode = detectedLang,
+            isRtl = com.example.engine.subtitle.ArabicTextUtils.isMostlyRtl(cleaned),
+            hasHarakat = com.example.engine.subtitle.ArabicTextUtils.containsHarakat(cleaned),
+        )
     }
 
     suspend fun updatePlaybackPosition(projectId: Long, positionMs: Long) {

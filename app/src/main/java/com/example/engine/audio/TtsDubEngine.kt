@@ -143,7 +143,9 @@ class TtsDubEngine(context: Context) {
     }
 
     /**
-     * Exact-position subtitle sync trigger. Call on playback ticks (e.g., every 100ms).
+     * Exact-position subtitle sync trigger with per-cue intonation blending.
+     * Combines the speaker's matched base pitch/rate with that specific cue's analyzed
+     * vocal Hz and RMS energy so emotional/excited lines lift and calm lines soften naturally.
      */
     fun onPlaybackTick(
         positionMs: Long,
@@ -152,6 +154,7 @@ class TtsDubEngine(context: Context) {
         preserveHarakat: Boolean,
         offlineOnly: Boolean,
         fitRateToCue: Boolean,
+        suppressSpeak: Boolean = false,
     ): SubtitleCueEntity? {
         if (cues.isEmpty()) return null
         val activeCue = cues.firstOrNull { positionMs >= it.startMs && positionMs < it.endMs }
@@ -167,7 +170,14 @@ class TtsDubEngine(context: Context) {
             val speaker = speakersByLabel[activeCue.speakerLabel]
             val spokenText = if (preserveHarakat) activeCue.text else ArabicTextUtils.stripHarakat(activeCue.text)
             val cueDurationMs = (activeCue.endMs - activeCue.startMs).coerceAtLeast(450L)
+
+            val basePitch = speaker?.pitchMultiplier ?: 1.0f
             val baseRate = speaker?.rateMultiplier ?: 1.0f
+            // Subtle per-cue intonation blending when YIN audio profiling analyzed this line
+            val cuePitchDelta = if (activeCue.detectedPitchHz != null && speaker?.estimatedPitchHz != null && speaker.estimatedPitchHz > 50f) {
+                ((activeCue.detectedPitchHz / speaker.estimatedPitchHz) - 1f).coerceIn(-0.14f, 0.14f)
+            } else 0f
+            val finalPitch = (basePitch * (1f + cuePitchDelta)).coerceIn(0.62f, 1.50f)
             val finalRate = if (fitRateToCue) {
                 estimateFitRate(spokenText, cueDurationMs, baseRate)
             } else baseRate
@@ -178,16 +188,18 @@ class TtsDubEngine(context: Context) {
                 lastSpeakerLabel = activeCue.speakerLabel,
             )
 
-            speakInternal(
-                text = spokenText,
-                languageCode = activeCue.languageCode,
-                preferredVoiceName = speaker?.voiceName,
-                preferredLocaleTag = speaker?.localeTag,
-                pitch = speaker?.pitchMultiplier ?: 1.0f,
-                rate = finalRate,
-                offlineOnly = offlineOnly,
-                flushQueue = true,
-            )
+            if (!suppressSpeak) {
+                speakInternal(
+                    text = spokenText,
+                    languageCode = activeCue.languageCode,
+                    preferredVoiceName = speaker?.voiceName,
+                    preferredLocaleTag = speaker?.localeTag,
+                    pitch = finalPitch,
+                    rate = finalRate,
+                    offlineOnly = offlineOnly,
+                    flushQueue = true,
+                )
+            }
         }
         return activeCue
     }
@@ -279,7 +291,7 @@ class TtsDubEngine(context: Context) {
         if (selectedVoice != null) {
             runCatching { engine.voice = selectedVoice }
         } else {
-            val targetLocale = if (languageCode == "ar") Locale("ar") else Locale.forLanguageTag(languageCode)
+            val targetLocale = Locale.forLanguageTag(if (languageCode == "ar") "ar" else languageCode)
             runCatching { engine.language = targetLocale }
         }
 
@@ -317,7 +329,6 @@ class TtsDubEngine(context: Context) {
     }
 
     private fun estimateFitRate(text: String, durationMs: Long, baseRate: Float): Float {
-        // Estimate natural speaking duration (~14 chars/sec English, ~11 base chars/sec Arabic)
         val unharakated = ArabicTextUtils.stripHarakat(text)
         val charsPerSec = if (ArabicTextUtils.containsArabic(unharakated)) 11.0f else 14.5f
         val estimatedMs = ((unharakated.length / charsPerSec) * 1000f).coerceAtLeast(450f)

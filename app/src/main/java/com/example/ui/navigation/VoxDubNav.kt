@@ -241,6 +241,7 @@ fun VoxDubApp(
                                         s.copy(ocrCropTopFraction = top, ocrCropBottomFraction = bottom)
                                     }
                                 },
+                                onStripAndConvertAudio = viewModel::stripAndConvertVideoAudio,
                                 onStartVoiceTranslate = viewModel::startVoiceTranslation,
                                 onStopVoiceTranslate = viewModel::stopVoiceTranslation,
                                 onAnalyzePitch = viewModel::analyzeActiveProjectPitch,

@@ -49,6 +49,9 @@ interface VoxDubDao {
     @Query("UPDATE subtitle_cues SET detectedPitchHz = :pitchHz, detectedEnergy = :energy WHERE id = :cueId")
     suspend fun updateCueAudioMetrics(cueId: Long, pitchHz: Float?, energy: Float?)
 
+    @Query("UPDATE subtitle_cues SET text = :text, languageCode = :languageCode, isRtl = :isRtl, hasHarakat = :hasHarakat WHERE id = :cueId")
+    suspend fun updateCueText(cueId: Long, text: String, languageCode: String, isRtl: Boolean, hasHarakat: Boolean)
+
     @Query("SELECT * FROM speaker_profiles WHERE projectId = :projectId ORDER BY cueCount DESC, label ASC")
     fun observeSpeakersForProject(projectId: Long): Flow<List<SpeakerProfileEntity>>
 

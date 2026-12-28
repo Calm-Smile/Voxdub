@@ -1,5 +1,6 @@
 package com.example.ui
 
+import android.graphics.Bitmap
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -40,6 +41,8 @@ data class VoxDubUiState(
     val ocrActive: Boolean = false,
     val lastOcrText: String = "",
     val lastOcrTranslatedText: String = "",
+    val ocrFramesScanned: Int = 0,
+    val ocrStatusNote: String? = null,
     val isAnalyzingPitch: Boolean = false,
     val statusBanner: String? = null,
     val searchQuery: String = "",
@@ -53,9 +56,12 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
     private val ocrActive = MutableStateFlow(false)
     private val lastOcrText = MutableStateFlow("")
     private val lastOcrTranslatedText = MutableStateFlow("")
+    private val ocrFramesScanned = MutableStateFlow(0)
+    private val ocrStatusNote = MutableStateFlow<String?>(null)
     private val isAnalyzingPitch = MutableStateFlow(false)
     private val statusBanner = MutableStateFlow<String?>(null)
     private val searchQuery = MutableStateFlow("")
+    private var lastPersistedPosMs = -1L
 
     private val activeProjectFlow = selectedProjectId.flatMapLatest { id ->
         if (id == null) flowOf(null) else container.repository.observeProject(id)
@@ -76,6 +82,11 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
     ) { mode, ocr, ocrTxt, ocrTrans, analyzing ->
         MetaState(mode, ocr, ocrTxt, ocrTrans, analyzing)
     }
+
+    private val ocrMetaFlow = combine(
+        ocrFramesScanned,
+        ocrStatusNote,
+    ) { frames, note -> frames to note }
 
     private val coreDataFlow = combine(
         container.repository.projectsFlow,
@@ -99,9 +110,9 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
     val uiState: StateFlow<VoxDubUiState> = combine(
         coreDataFlow,
         metaFlow,
+        ocrMetaFlow,
         engineFlow,
-    ) { core, meta, engine ->
-        // Auto-select most recent project for Voices/Player convenience when none selected
+    ) { core, meta, ocrMeta, engine ->
         VoxDubUiState(
             projects = core.projects,
             activeProject = core.active ?: core.projects.firstOrNull(),
@@ -114,6 +125,8 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
             ocrActive = meta.ocrActive,
             lastOcrText = meta.lastOcrText,
             lastOcrTranslatedText = meta.lastOcrTranslatedText,
+            ocrFramesScanned = ocrMeta.first,
+            ocrStatusNote = ocrMeta.second,
             isAnalyzingPitch = meta.isAnalyzingPitch,
             statusBanner = engine.statusBanner,
             searchQuery = engine.searchQuery,
@@ -141,6 +154,9 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
             container.ocrReader.reset()
             lastOcrText.value = ""
             lastOcrTranslatedText.value = ""
+            ocrFramesScanned.value = 0
+            ocrStatusNote.value = null
+            lastPersistedPosMs = -1L
             selectedProjectId.value = projectId
         }
     }
@@ -157,7 +173,7 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
         viewModelScope.launch {
             val id = container.repository.importVideoUri(uri)
             selectedProjectId.value = id
-            statusBanner.value = "Video added. Attach an SRT, VTT, or ASS subtitle file or enable Screen OCR."
+            statusBanner.value = "Video added. Attach SRT/VTT/ASS subtitles, run Screen OCR, or strip video audio."
             onReady(id)
         }
     }
@@ -168,7 +184,15 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
             val result = container.repository.attachSubtitleUri(projectId, uri, preserve)
             result.onSuccess { count ->
                 container.ttsEngine.resetSyncCursor()
-                statusBanner.value = "Loaded $count timed subtitle cues with speaker voice mapping."
+                statusBanner.value = "Loaded $count cues. Profiling speaker pitch & tone from video audio…"
+                // Automatically analyze original speaker pitch/tone when a local video is attached
+                val project = uiState.value.projects.firstOrNull { it.id == projectId }
+                if (project != null && project.uriString.isNotBlank()) {
+                    isAnalyzingPitch.value = true
+                    val summary = container.repository.analyzeProjectPitch(projectId, uiState.value.ttsState.voices)
+                    statusBanner.value = "Loaded $count cues • ${summary.message}"
+                    isAnalyzingPitch.value = false
+                }
             }.onFailure { err ->
                 statusBanner.value = err.localizedMessage ?: "Failed to parse subtitle file."
             }
@@ -210,7 +234,12 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
 
     fun toggleOcrActive(active: Boolean) {
         ocrActive.value = active
-        if (!active) container.ocrReader.reset()
+        if (!active) {
+            container.ocrReader.reset()
+            ocrStatusNote.value = null
+        } else {
+            ocrStatusNote.value = "Scanning crop band…"
+        }
     }
 
     fun onVideoPositionTick(positionMs: Long, isPlaying: Boolean) {
@@ -219,6 +248,9 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
         if (!isPlaying || state.playbackMode != PlaybackMode.SUBTITLE_DUB) return
 
         val speakersMap = state.activeSpeakers.associateBy { it.label }
+        val needsTranslation = state.settings.autoTranslateSubtitles &&
+            !state.settings.translateSourceLang.equals(state.settings.translateTargetLang, ignoreCase = true)
+
         val cue = container.ttsEngine.onPlaybackTick(
             positionMs = positionMs,
             cues = state.activeCues,
@@ -226,10 +258,15 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
             preserveHarakat = state.settings.preserveArabicHarakat,
             offlineOnly = state.settings.offlineVoicesOnly,
             fitRateToCue = state.settings.fitSpeechRateToCue,
+            // Wait to speak only when translating to a DIFFERENT language
+            suppressSpeak = needsTranslation && state.activeCues.any {
+                positionMs >= it.startMs && positionMs < it.endMs &&
+                    !it.languageCode.equals(state.settings.translateTargetLang, ignoreCase = true)
+            },
         )
-        // Optional auto-translation of cues when user explicitly enables it
-        if (cue != null && state.settings.autoTranslateSubtitles &&
-            cue.languageCode != state.settings.translateTargetLang
+
+        if (cue != null && needsTranslation &&
+            !cue.languageCode.equals(state.settings.translateTargetLang, ignoreCase = true)
         ) {
             viewModelScope.launch {
                 val translated = container.voiceTranslator.translateOffline(
@@ -237,24 +274,24 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
                     sourceCode = cue.languageCode,
                     targetCode = state.settings.translateTargetLang,
                 )
-                if (!translated.isNullOrBlank()) {
-                    val sp = speakersMap[cue.speakerLabel]
-                    container.ttsEngine.speakDirect(
-                        text = translated,
-                        speakerLabel = cue.speakerLabel,
-                        languageCode = state.settings.translateTargetLang,
-                        pitch = sp?.pitchMultiplier ?: 1.0f,
-                        rate = sp?.rateMultiplier ?: 1.0f,
-                        voiceName = sp?.voiceName,
-                        offlineOnly = state.settings.offlineVoicesOnly,
-                        preserveHarakat = state.settings.preserveArabicHarakat,
-                        flushQueue = true,
-                    )
-                }
+                val sp = speakersMap[cue.speakerLabel]
+                val spoken = translated ?: cue.text
+                container.ttsEngine.speakDirect(
+                    text = spoken,
+                    speakerLabel = cue.speakerLabel,
+                    languageCode = if (translated != null) state.settings.translateTargetLang else cue.languageCode,
+                    pitch = sp?.pitchMultiplier ?: 1.0f,
+                    rate = sp?.rateMultiplier ?: 1.0f,
+                    voiceName = sp?.voiceName,
+                    offlineOnly = state.settings.offlineVoicesOnly,
+                    preserveHarakat = state.settings.preserveArabicHarakat,
+                    flushQueue = true,
+                )
             }
         }
-        // Check id for safe update
-        if (project.id > 0L && positionMs % 1500L < 160L) {
+
+        if (project.id > 0L && kotlin.math.abs(positionMs - lastPersistedPosMs) >= 1500L) {
+            lastPersistedPosMs = positionMs
             viewModelScope.launch {
                 container.repository.updatePlaybackPosition(project.id, positionMs)
             }
@@ -262,6 +299,7 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun persistPosition(projectId: Long, positionMs: Long, durationMs: Long = 0L) {
+        lastPersistedPosMs = positionMs
         viewModelScope.launch {
             container.repository.updatePlaybackPosition(projectId, positionMs)
             if (durationMs > 0L) container.repository.updateDuration(projectId, durationMs)
@@ -276,18 +314,29 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
         container.ttsEngine.stopSpeaking()
     }
 
-    fun processOcrBitmap(bitmap: android.graphics.Bitmap) {
+    fun processOcrBitmap(bitmap: Bitmap, forceEmit: Boolean = false) {
         val state = uiState.value
-        if (!state.ocrActive || state.playbackMode != PlaybackMode.SCREEN_OCR) return
+        if (!forceEmit && (!state.ocrActive || state.playbackMode != PlaybackMode.SCREEN_OCR)) return
         viewModelScope.launch {
             val result = container.ocrReader.processFrame(
                 frameBitmap = bitmap,
                 cropTopFraction = state.settings.ocrCropTopFraction,
                 cropBottomFraction = state.settings.ocrCropBottomFraction,
+                forceEmit = forceEmit,
             )
-            if (result != null && result.text.isNotBlank() && result.isNewLine) {
+            if (result == null) return@launch
+            ocrFramesScanned.value = result.framesScanned
+            if (result.confidenceNote != null) {
+                ocrStatusNote.value = result.confidenceNote
+            } else if (result.text.isNotBlank()) {
+                val passLabel = if (result.usedHighContrastFallback) "high-contrast pass" else "direct pass"
+                ocrStatusNote.value = "Frame #${result.framesScanned} • detected via $passLabel"
+            }
+
+            if (result.text.isNotBlank() && result.isNewLine) {
                 lastOcrText.value = result.text
-                if (state.settings.autoTranslateSubtitles) {
+                val sameLang = state.settings.translateSourceLang.equals(state.settings.translateTargetLang, ignoreCase = true)
+                if (state.settings.autoTranslateSubtitles && !sameLang) {
                     val translated = container.voiceTranslator.translateOffline(
                         text = result.text,
                         sourceCode = state.settings.translateSourceLang,
@@ -317,23 +366,120 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
+    /**
+     * Strips the audio track directly from the active local video, isolates speech segments with VAD,
+     * clusters speakers using YIN fundamental frequency (Hz), transcribes segments directly on
+     * Android 13+ without the microphone, skips translation when source == target (direct same-language
+     * conversion), or translates offline via ML Kit packs when different, then saves into Room.
+     */
+    fun stripAndConvertVideoAudio() {
+        val state = uiState.value
+        val project = state.activeProject ?: return
+        if (project.uriString.isBlank() || state.translatorState.isStrippingAudio) return
+
+        viewModelScope.launch {
+            val srcLang = state.settings.translateSourceLang
+            val tgtLang = state.settings.translateTargetLang
+            val isSameLanguage = srcLang.equals(tgtLang, ignoreCase = true)
+
+            container.voiceTranslator.updateStripProgress(true, "Stripping audio track from video…")
+            val stripResult = container.videoAudioExtractor.stripAndSegmentVideoAudio(
+                videoUriString = project.uriString,
+                onProgress = { msg -> container.voiceTranslator.updateStripProgress(true, msg) },
+            )
+
+            if (stripResult.segments.isEmpty()) {
+                container.voiceTranslator.updateStripProgress(
+                    isStripping = false,
+                    progressText = stripResult.message,
+                    wavPath = stripResult.fullWavFile?.absolutePath,
+                    segmentCount = 0,
+                )
+                return@launch
+            }
+
+            val supportsDirectStt = container.voiceTranslator.supportsDirectFileTranscription()
+            val transcribedCount: Int
+            val finalTexts = mutableListOf<String>()
+
+            if (supportsDirectStt) {
+                var okCount = 0
+                stripResult.segments.forEachIndexed { idx, seg ->
+                    container.voiceTranslator.updateStripProgress(
+                        true,
+                        "Transcribing segment ${idx + 1}/${stripResult.segments.size} offline (${seg.speakerLabel})…",
+                    )
+                    val heard = container.voiceTranslator.transcribeStrippedPcmSegment(seg.pcm16kFile, srcLang)
+                    if (!heard.isNullOrBlank()) {
+                        okCount++
+                        val finalText = if (isSameLanguage) {
+                            heard
+                        } else {
+                            container.voiceTranslator.translateOffline(heard, srcLang, tgtLang) ?: heard
+                        }
+                        finalTexts.add(finalText)
+                    } else {
+                        finalTexts.add("")
+                    }
+                }
+                transcribedCount = okCount
+            } else {
+                transcribedCount = 0
+                repeat(stripResult.segments.size) { finalTexts.add("") }
+            }
+
+            val savedCount = container.repository.saveStrippedTranscript(
+                projectId = project.id,
+                segments = stripResult.segments,
+                speakerPitchesHz = stripResult.speakerPitchesHz,
+                cueTexts = finalTexts,
+                languageCode = tgtLang,
+                preserveHarakat = state.settings.preserveArabicHarakat,
+            )
+
+            val summary = when {
+                transcribedCount > 0 && isSameLanguage ->
+                    "Stripped & converted $transcribedCount/$savedCount same-language segments (${stripResult.speakerPitchesHz.size} matched voice profile(s)). Ready to play!"
+                transcribedCount > 0 ->
+                    "Stripped & translated $transcribedCount/$savedCount segments ($srcLang → $tgtLang) with matched speaker pitch. Ready to play!"
+                !supportsDirectStt ->
+                    "Stripped $savedCount timed speech segments & matched speaker pitch (${stripResult.speakerPitchesHz.size} voice(s)). Direct file STT requires Android 13+; tap any cue to paste/edit text or use Live Mic."
+                else ->
+                    "Stripped $savedCount timed speech segments & matched speaker pitch. Install the offline $srcLang speech recognition pack in Android Settings for automatic transcription."
+            }
+
+            container.voiceTranslator.updateStripProgress(
+                isStripping = false,
+                progressText = summary,
+                wavPath = stripResult.fullWavFile?.absolutePath,
+                segmentCount = savedCount,
+            )
+            statusBanner.value = summary
+            if (transcribedCount > 0) {
+                playbackMode.value = PlaybackMode.SUBTITLE_DUB
+            }
+        }
+    }
+
     fun startVoiceTranslation() {
         val state = uiState.value
-        container.voiceTranslator.startLiveListening(
-            sourceCode = state.settings.translateSourceLang,
-        ) { spokenText, estPitch, estRate ->
+        val srcLang = state.settings.translateSourceLang
+        val tgtLang = state.settings.translateTargetLang
+        val isSameLang = srcLang.equals(tgtLang, ignoreCase = true)
+
+        container.voiceTranslator.startLiveListening(sourceCode = srcLang) { spokenText, estPitch, estRate ->
             viewModelScope.launch {
-                val translated = container.voiceTranslator.translateOffline(
-                    text = spokenText,
-                    sourceCode = state.settings.translateSourceLang,
-                    targetCode = state.settings.translateTargetLang,
-                )
-                if (!translated.isNullOrBlank()) {
-                    container.voiceTranslator.updateLiveTranslated(translated)
+                val outputText = if (isSameLang) {
+                    spokenText
+                } else {
+                    container.voiceTranslator.translateOffline(spokenText, srcLang, tgtLang)
+                }
+                if (!outputText.isNullOrBlank()) {
+                    container.voiceTranslator.updateLiveTranslated(outputText)
                     container.ttsEngine.speakDirect(
-                        text = translated,
-                        speakerLabel = "Live Dub",
-                        languageCode = state.settings.translateTargetLang,
+                        text = outputText,
+                        speakerLabel = if (isSameLang) "Live Dub" else "Live Translate",
+                        languageCode = tgtLang,
                         pitch = estPitch,
                         rate = estRate,
                         offlineOnly = state.settings.offlineVoicesOnly,
@@ -355,9 +501,20 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
         if (isAnalyzingPitch.value) return
         viewModelScope.launch {
             isAnalyzingPitch.value = true
-            val summary = container.repository.analyzeProjectPitch(project.id)
+            val summary = container.repository.analyzeProjectPitch(project.id, uiState.value.ttsState.voices)
             statusBanner.value = summary.message
             isAnalyzingPitch.value = false
+        }
+    }
+
+    fun updateCueText(cue: SubtitleCueEntity, newText: String) {
+        viewModelScope.launch {
+            container.repository.updateCueText(
+                cueId = cue.id,
+                newText = newText,
+                languageCode = uiState.value.settings.translateTargetLang,
+                preserveHarakat = uiState.value.settings.preserveArabicHarakat,
+            )
         }
     }
 

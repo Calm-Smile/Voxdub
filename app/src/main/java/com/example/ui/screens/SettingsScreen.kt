@@ -18,13 +18,13 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeDown
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.SettingsVoice
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.Translate
-import androidx.compose.material.icons.rounded.VolumeDown
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -81,7 +81,7 @@ fun SettingsScreen(
             // Audio Mixing & Exact Cue Sync
             item {
                 SettingsGroupCard(title = "Audio & Cue Sync", icon = {
-                    Icon(Icons.Rounded.VolumeDown, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                    Icon(Icons.AutoMirrored.Rounded.VolumeDown, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                 }) {
                     SwitchRow(
                         title = "Duck Original Video Audio",
@@ -179,10 +179,18 @@ fun SettingsScreen(
                             modifier = Modifier.weight(1f),
                         )
                     }
+                    val sameLang = settings.translateSourceLang.equals(settings.translateTargetLang, ignoreCase = true)
+                    if (sameLang) {
+                        Text(
+                            text = "Same language selected — VoxDub will convert subtitles/audio directly to voice without translation.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary,
+                        )
+                    }
                     SwitchRow(
-                        title = "Auto-Translate Subtitles & OCR",
-                        subtitle = "Translates cues/captions into your target language offline before speaking.",
-                        checked = settings.autoTranslateSubtitles,
+                        title = "Translate Subtitles & OCR",
+                        subtitle = "Off or same-language keeps original text; enable with two different languages to translate offline before speaking.",
+                        checked = settings.autoTranslateSubtitles && !sameLang,
                         onCheckedChange = { onUpdateSettings { s -> s.copy(autoTranslateSubtitles = it) } },
                         testTag = "setting_auto_translate",
                     )

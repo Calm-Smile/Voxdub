@@ -11,6 +11,7 @@ import com.example.engine.subtitle.TonePreset
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.nio.ByteOrder
+import kotlin.math.abs
 import kotlin.math.sqrt
 
 data class CuePitchResult(
@@ -27,10 +28,10 @@ data class PitchAnalysisSummary(
 )
 
 /**
- * Offline on-device acoustic speaker profiler.
- * Decodes short PCM windows from the local video's audio track via MediaExtractor + MediaCodec,
- * estimates fundamental frequency (pitch Hz) via autocorrelation in the human speech band (75-360 Hz),
- * and computes RMS energy to automatically tune each speaker's TTS pitch, rate, and tone preset.
+ * Offline on-device acoustic speaker profiler using timestamp-accurate PCM decoding
+ * and the YIN cumulative mean normalized difference (CMND) pitch estimator.
+ * Rejects silence/unvoiced consonants and octave errors across multiple overlapping frames
+ * to accurately match each speaker's fundamental frequency (Hz), vocal energy, and cadence.
  */
 class AudioPitchProfiler(private val context: Context) {
 
@@ -38,6 +39,7 @@ class AudioPitchProfiler(private val context: Context) {
         videoUriString: String,
         cues: List<SubtitleCueEntity>,
         speakers: List<SpeakerProfileEntity>,
+        availableVoices: List<TtsVoiceInfo> = emptyList(),
     ): PitchAnalysisSummary = withContext(Dispatchers.IO) {
         if (videoUriString.isBlank() || cues.isEmpty()) {
             return@withContext PitchAnalysisSummary(
@@ -51,72 +53,51 @@ class AudioPitchProfiler(private val context: Context) {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
         try {
-            val uri = Uri.parse(videoUriString)
-            extractor.setDataSource(context, uri, null)
-
-            var audioTrackIndex = -1
-            var audioFormat: MediaFormat? = null
-            for (i in 0 until extractor.trackCount) {
-                val fmt = extractor.getTrackFormat(i)
-                val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
-                if (mime.startsWith("audio/")) {
-                    audioTrackIndex = i
-                    audioFormat = fmt
-                    break
-                }
-            }
-            if (audioTrackIndex == -1 || audioFormat == null) {
-                return@withContext PitchAnalysisSummary(
-                    cueResults = emptyList(),
-                    updatedSpeakers = speakers,
-                    analyzedCount = 0,
-                    message = "No audio track found in this video.",
-                )
-            }
-
-            extractor.selectTrack(audioTrackIndex)
-            val mime = audioFormat.getString(MediaFormat.KEY_MIME) ?: return@withContext PitchAnalysisSummary(
+            extractor.setDataSource(context, Uri.parse(videoUriString), null)
+            val audioInfo = selectAudioTrack(extractor) ?: return@withContext PitchAnalysisSummary(
                 cueResults = emptyList(),
                 updatedSpeakers = speakers,
                 analyzedCount = 0,
-                message = "Unsupported audio format.",
+                message = "No audio track found in this video.",
             )
-            val sampleRate = audioFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
-            val channels = if (audioFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                audioFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
-            } else 1
 
-            codec = MediaCodec.createDecoderByType(mime)
-            codec.configure(audioFormat, null, null, 0)
+            val sampleRate = audioInfo.sampleRate
+            val channels = audioInfo.channels
+            codec = MediaCodec.createDecoderByType(audioInfo.mime)
+            codec.configure(audioInfo.format, null, null, 0)
             codec.start()
 
-            // Sample up to 36 cues evenly distributed so analysis completes quickly offline.
-            val step = (cues.size / 36).coerceAtLeast(1)
+            // Sample up to 48 cues evenly distributed across the video
+            val step = (cues.size / 48).coerceAtLeast(1)
             val sampleCues = cues.filterIndexed { index, _ -> index % step == 0 }
             val results = mutableListOf<CuePitchResult>()
             val speakerPitches = mutableMapOf<String, MutableList<Float>>()
             val speakerEnergies = mutableMapOf<String, MutableList<Float>>()
+            val speakerCharRates = mutableMapOf<String, MutableList<Float>>()
 
             for (cue in sampleCues) {
                 val windowStartUs = cue.startMs * 1000L
-                val windowDurationMs = (cue.endMs - cue.startMs).coerceIn(350L, 1800L)
-                val monoSamples = decodeWindowPcm(
+                val windowEndUs = (cue.endMs * 1000L).coerceAtMost(windowStartUs + 2_200_000L)
+                val monoSamples = decodeExactWindowPcm(
                     extractor = extractor,
                     codec = codec,
                     startUs = windowStartUs,
-                    durationMs = windowDurationMs,
+                    endUs = windowEndUs,
                     sampleRate = sampleRate,
                     channels = channels,
                 )
-                if (monoSamples.size < sampleRate / 10) continue
+                if (monoSamples.size < sampleRate / 12) continue
 
                 val rms = computeRms(monoSamples)
-                val pitchHz = if (rms > 0.015f) estimatePitchAutocorrelation(monoSamples, sampleRate) else null
+                val pitchHz = estimateMedianPitchYin(monoSamples, sampleRate)
                 results.add(CuePitchResult(cue.id, pitchHz, rms))
                 if (pitchHz != null) {
                     speakerPitches.getOrPut(cue.speakerLabel) { mutableListOf() }.add(pitchHz)
                 }
                 speakerEnergies.getOrPut(cue.speakerLabel) { mutableListOf() }.add(rms)
+                val durationSec = ((cue.endMs - cue.startMs).coerceAtLeast(400L)) / 1000f
+                val cps = cue.text.length / durationSec
+                speakerCharRates.getOrPut(cue.speakerLabel) { mutableListOf() }.add(cps)
             }
 
             if (results.isEmpty()) {
@@ -128,34 +109,66 @@ class AudioPitchProfiler(private val context: Context) {
                 )
             }
 
+            // Compute global energy median so speaker energy is normalized relative to THIS video's mix
+            val allEnergies = results.map { it.rmsEnergy }.filter { it > 0.005f }
+            val mixMedianEnergy = if (allEnergies.isNotEmpty()) median(allEnergies) else 0.08f
+            val targetLang = cues.firstOrNull()?.languageCode ?: "en"
+
             val updatedSpeakers = speakers.map { speaker ->
-                val pitches = speakerPitches[speaker.label]
-                val energies = speakerEnergies[speaker.label]
-                if (pitches.isNullOrEmpty()) {
+                val rawPitches = speakerPitches[speaker.label].orEmpty()
+                val filteredPitches = removeOutliersIqr(rawPitches)
+                val energies = speakerEnergies[speaker.label].orEmpty()
+                val cpsList = speakerCharRates[speaker.label].orEmpty()
+
+                if (filteredPitches.isEmpty()) {
                     speaker
                 } else {
-                    val medianPitch = median(pitches)
-                    val avgEnergy = energies?.average()?.toFloat() ?: 0.08f
-                    // Map fundamental frequency (~150Hz reference) cleanly into TTS pitch multiplier 0.72..1.35
-                    val pitchMult = (medianPitch / 155f).coerceIn(0.72f, 1.35f)
-                    val rateMult = when {
-                        avgEnergy > 0.16f -> 1.08f
-                        avgEnergy < 0.045f -> 0.92f
-                        else -> 1.00f
+                    val medianPitch = median(filteredPitches)
+                    val relEnergy = if (energies.isNotEmpty() && mixMedianEnergy > 0.001f) {
+                        median(energies) / mixMedianEnergy
+                    } else 1.0f
+                    val avgCps = if (cpsList.isNotEmpty()) median(cpsList) else 13.0f
+
+                    // Pick an offline voice matching the speaker's vocal register if multiple exist
+                    val wantsHighVoice = medianPitch >= 175f
+                    val matchedVoice = pickVoiceForRegister(availableVoices, targetLang, wantsHighVoice)
+                    // Calibrate pitch multiplier relative to the chosen voice's natural baseline
+                    val voiceBaselineHz = when {
+                        matchedVoice?.name?.contains("female", true) == true ||
+                            matchedVoice?.name?.contains("-f-", true) == true -> 205f
+                        matchedVoice?.name?.contains("male", true) == true ||
+                            matchedVoice?.name?.contains("-m-", true) == true -> 128f
+                        wantsHighVoice -> 195f
+                        else -> 135f
                     }
+                    val pitchMult = (medianPitch / voiceBaselineHz).coerceIn(0.68f, 1.42f)
+
+                    // Derive speaking rate from BOTH cue cadence and relative energy
+                    val baseCadence = if (targetLang == "ar") 11.0f else 14.0f
+                    val cadenceRatio = (avgCps / baseCadence).coerceIn(0.82f, 1.28f)
+                    val energyNudge = when {
+                        relEnergy > 1.28f -> 0.06f
+                        relEnergy < 0.72f -> -0.06f
+                        else -> 0f
+                    }
+                    val rateMult = (cadenceRatio + energyNudge).coerceIn(0.80f, 1.32f)
+
                     val tone = when {
-                        medianPitch < 125f && avgEnergy < 0.11f -> TonePreset.DEEP_CALM
-                        medianPitch < 145f -> TonePreset.WARM_NARRATOR
-                        medianPitch > 210f && avgEnergy > 0.12f -> TonePreset.ENERGETIC
-                        medianPitch > 190f -> TonePreset.BRIGHT_CLEAR
-                        avgEnergy < 0.055f -> TonePreset.SOFT_LOW
+                        medianPitch < 125f && relEnergy <= 1.05f -> TonePreset.DEEP_CALM
+                        medianPitch < 150f -> TonePreset.WARM_NARRATOR
+                        medianPitch > 210f && relEnergy > 1.15f -> TonePreset.ENERGETIC
+                        medianPitch > 180f -> TonePreset.BRIGHT_CLEAR
+                        relEnergy < 0.75f -> TonePreset.SOFT_LOW
                         else -> TonePreset.EXPRESSIVE
                     }
+
                     speaker.copy(
                         estimatedPitchHz = medianPitch,
-                        pitchMultiplier = (pitchMult * 20f).toInt() / 20f,
-                        rateMultiplier = (rateMult * 20f).toInt() / 20f,
+                        pitchMultiplier = roundToStep(pitchMult, 0.02f),
+                        rateMultiplier = roundToStep(rateMult, 0.02f),
                         tonePreset = tone.name,
+                        voiceName = speaker.voiceName ?: matchedVoice?.name,
+                        localeTag = speaker.localeTag ?: matchedVoice?.localeTag,
                     )
                 }
             }
@@ -164,7 +177,7 @@ class AudioPitchProfiler(private val context: Context) {
                 cueResults = results,
                 updatedSpeakers = updatedSpeakers,
                 analyzedCount = results.size,
-                message = "Profiled ${results.size} cues across ${updatedSpeakers.count { it.estimatedPitchHz != null }} speakers offline.",
+                message = "YIN profiled ${results.size} cues across ${updatedSpeakers.count { it.estimatedPitchHz != null }} speakers offline.",
             )
         } catch (t: Throwable) {
             PitchAnalysisSummary(
@@ -180,28 +193,33 @@ class AudioPitchProfiler(private val context: Context) {
         }
     }
 
-    private fun decodeWindowPcm(
+    /**
+     * Exact timestamp-aligned decoder: seeks just before [startUs], discards frames
+     * prior to [startUs], and collects mono float PCM samples up to [endUs].
+     */
+    internal fun decodeExactWindowPcm(
         extractor: MediaExtractor,
         codec: MediaCodec,
         startUs: Long,
-        durationMs: Long,
+        endUs: Long,
         sampleRate: Int,
         channels: Int,
     ): FloatArray {
-        val targetSamples = ((sampleRate * durationMs) / 1000L).toInt().coerceAtMost(sampleRate * 2)
+        val durationUs = (endUs - startUs).coerceIn(250_000L, 2_200_000L)
+        val targetSamples = ((sampleRate * durationUs) / 1_000_000L).toInt().coerceAtMost(sampleRate * 2)
         val collected = FloatArray(targetSamples)
         var writePos = 0
 
         codec.flush()
-        extractor.seekTo(startUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+        extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
 
         val info = MediaCodec.BufferInfo()
         var sawInputEos = false
         var iterations = 0
-        while (writePos < targetSamples && iterations < 120) {
+        while (writePos < targetSamples && iterations < 220) {
             iterations++
             if (!sawInputEos) {
-                val inputIndex = codec.dequeueInputBuffer(10_000L)
+                val inputIndex = codec.dequeueInputBuffer(8_000L)
                 if (inputIndex >= 0) {
                     val buf = codec.getInputBuffer(inputIndex)
                     if (buf != null) {
@@ -217,13 +235,16 @@ class AudioPitchProfiler(private val context: Context) {
                 }
             }
 
-            val outputIndex = codec.dequeueOutputBuffer(info, 10_000L)
+            val outputIndex = codec.dequeueOutputBuffer(info, 8_000L)
             if (outputIndex >= 0) {
                 val outBuf = codec.getOutputBuffer(outputIndex)
-                if (outBuf != null && info.size > 0) {
+                if (outBuf != null && info.size > 0 && info.presentationTimeUs >= startUs - 50_000L) {
                     val shortBuf = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
                     val frameCount = shortBuf.remaining() / channels
-                    var f = 0
+                    // Skip partial leading frames before startUs
+                    val skipUs = (startUs - info.presentationTimeUs).coerceAtLeast(0L)
+                    val skipFrames = ((skipUs * sampleRate) / 1_000_000L).toInt().coerceAtMost(frameCount)
+                    var f = skipFrames
                     while (f < frameCount && writePos < targetSamples) {
                         var sum = 0f
                         for (c in 0 until channels) {
@@ -234,63 +255,186 @@ class AudioPitchProfiler(private val context: Context) {
                     }
                 }
                 codec.releaseOutputBuffer(outputIndex, false)
-                if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
+                if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0 || info.presentationTimeUs >= endUs) {
+                    break
+                }
             }
         }
         return if (writePos == targetSamples) collected else collected.copyOf(writePos)
     }
 
-    private fun computeRms(samples: FloatArray): Float {
-        if (samples.isEmpty()) return 0f
-        var sumSq = 0.0
-        for (s in samples) sumSq += (s * s)
-        return sqrt(sumSq / samples.size).toFloat()
+    /**
+     * Multi-frame YIN fundamental frequency estimator over 75-380 Hz human speech band.
+     */
+    internal fun estimateMedianPitchYin(samples: FloatArray, sampleRate: Int): Float? {
+        val frameSize = (sampleRate * 0.032f).toInt().coerceIn(512, 2048)
+        val hop = frameSize / 2
+        if (samples.size < frameSize) return null
+
+        val minLag = (sampleRate / 380f).toInt().coerceAtLeast(10)
+        val maxLag = (sampleRate / 75f).toInt().coerceAtMost(frameSize / 2 - 1)
+        if (maxLag <= minLag + 2) return null
+
+        val framePitches = mutableListOf<Float>()
+        val diff = FloatArray(maxLag + 1)
+        val cmnd = FloatArray(maxLag + 1)
+
+        var pos = 0
+        while (pos + frameSize <= samples.size) {
+            val energy = computeFrameRms(samples, pos, frameSize)
+            // Voicing energy gate: ignore silence and quiet background hiss
+            if (energy > 0.018f) {
+                val zcr = computeZcr(samples, pos, frameSize)
+                // Unvoiced fricatives (s/f/sh) have very high ZCR (> 0.35); voiced vowels are lower
+                if (zcr < 0.30f) {
+                    diff[0] = 0f
+                    cmnd[0] = 1f
+                    var runningSum = 0f
+                    for (tau in 1..maxLag) {
+                        var sum = 0f
+                        val limit = frameSize - tau
+                        var j = 0
+                        while (j < limit) {
+                            val d = samples[pos + j] - samples[pos + j + tau]
+                            sum += d * d
+                            j++
+                        }
+                        diff[tau] = sum
+                        runningSum += sum
+                        cmnd[tau] = if (runningSum > 0.00001f) sum * tau / runningSum else 1f
+                    }
+
+                    // YIN absolute threshold (0.16) to avoid octave doubling
+                    var foundTau = -1
+                    for (tau in minLag until maxLag) {
+                        if (cmnd[tau] < 0.16f) {
+                            var t = tau
+                            while (t + 1 < maxLag && cmnd[t + 1] < cmnd[t]) t++
+                            foundTau = t
+                            break
+                        }
+                    }
+                    if (foundTau == -1) {
+                        // Fallback to global minimum if clearly periodic (< 0.28)
+                        var minVal = 1f
+                        for (tau in minLag until maxLag) {
+                            if (cmnd[tau] < minVal) {
+                                minVal = cmnd[tau]
+                                foundTau = tau
+                            }
+                        }
+                        if (minVal > 0.28f) foundTau = -1
+                    }
+
+                    if (foundTau > 0) {
+                        // Parabolic interpolation for sub-sample frequency precision
+                        val betterTau = if (foundTau in (minLag + 1) until maxLag) {
+                            val s0 = cmnd[foundTau - 1]
+                            val s1 = cmnd[foundTau]
+                            val s2 = cmnd[foundTau + 1]
+                            val denom = 2f * (2f * s1 - s2 - s0)
+                            if (abs(denom) > 0.0001f) (foundTau + (s0 - s2) / denom) else foundTau.toFloat()
+                        } else foundTau.toFloat()
+                        val hz = sampleRate / betterTau
+                        if (hz in 75f..380f) framePitches.add(hz)
+                    }
+                }
+            }
+            pos += hop
+        }
+
+        if (framePitches.size < 2) return null
+        val cleaned = removeOutliersIqr(framePitches)
+        return if (cleaned.isNotEmpty()) median(cleaned) else median(framePitches)
     }
 
-    /**
-     * Normalized autocorrelation pitch estimator over the human vocal range (75 Hz - 360 Hz).
-     */
-    private fun estimatePitchAutocorrelation(samples: FloatArray, sampleRate: Int): Float? {
-        val frameSize = (sampleRate * 0.04f).toInt().coerceIn(256, 2048)
-        if (samples.size < frameSize) return null
-        val minLag = (sampleRate / 360f).toInt().coerceAtLeast(10)
-        val maxLag = (sampleRate / 75f).toInt().coerceAtMost(frameSize / 2)
-
-        // Take middle high-energy frame to avoid leading silence
-        val offset = ((samples.size - frameSize) / 2).coerceAtLeast(0)
-        var bestLag = -1
-        var bestCorr = 0.0f
-        var energy = 0.0
-        for (i in 0 until frameSize) {
-            val v = samples[offset + i]
-            energy += v * v
-        }
-        if (energy < 0.05) return null
-
-        for (lag in minLag..maxLag) {
-            var corr = 0.0
-            var norm = 0.0
-            val limit = frameSize - lag
-            var i = 0
-            while (i < limit) {
-                val a = samples[offset + i]
-                val b = samples[offset + i + lag]
-                corr += a * b
-                norm += b * b
-                i++
-            }
-            val normalized = if (norm > 0.0001) (corr / sqrt(energy * norm)).toFloat() else 0f
-            if (normalized > bestCorr) {
-                bestCorr = normalized
-                bestLag = lag
+    private fun pickVoiceForRegister(
+        voices: List<TtsVoiceInfo>,
+        langCode: String,
+        wantsHighVoice: Boolean,
+    ): TtsVoiceInfo? {
+        val candidates = voices.filter { it.isOffline && it.languageCode.equals(langCode, true) }
+        if (candidates.size < 2) return candidates.firstOrNull()
+        val match = candidates.firstOrNull { v ->
+            val n = v.name.lowercase()
+            if (wantsHighVoice) {
+                n.contains("female") || n.contains("-f-") || n.contains("sfg") || n.contains("ard") || n.contains("ana")
+            } else {
+                n.contains("male") || n.contains("-m-") || n.contains("sfb") || n.contains("ard") || n.contains("omar")
             }
         }
-        return if (bestLag > 0 && bestCorr > 0.42f) sampleRate.toFloat() / bestLag.toFloat() else null
+        return match ?: if (wantsHighVoice) candidates.firstOrNull() else candidates.lastOrNull()
+    }
+
+    private fun computeRms(samples: FloatArray): Float = computeFrameRms(samples, 0, samples.size)
+
+    private fun computeFrameRms(samples: FloatArray, offset: Int, length: Int): Float {
+        if (length <= 0) return 0f
+        var sumSq = 0.0
+        val end = (offset + length).coerceAtMost(samples.size)
+        for (i in offset until end) {
+            val s = samples[i]
+            sumSq += s * s
+        }
+        return sqrt(sumSq / (end - offset).coerceAtLeast(1)).toFloat()
+    }
+
+    private fun computeZcr(samples: FloatArray, offset: Int, length: Int): Float {
+        val end = (offset + length).coerceAtMost(samples.size)
+        if (end - offset < 2) return 0f
+        var crossings = 0
+        for (i in (offset + 1) until end) {
+            if ((samples[i] >= 0f && samples[i - 1] < 0f) || (samples[i] < 0f && samples[i - 1] >= 0f)) {
+                crossings++
+            }
+        }
+        return crossings.toFloat() / (end - offset - 1).toFloat()
+    }
+
+    private fun removeOutliersIqr(values: List<Float>): List<Float> {
+        if (values.size < 4) return values
+        val sorted = values.sorted()
+        val q1 = sorted[sorted.size / 4]
+        val q3 = sorted[(sorted.size * 3) / 4]
+        val iqr = (q3 - q1).coerceAtLeast(8f)
+        val low = q1 - 1.5f * iqr
+        val high = q3 + 1.5f * iqr
+        val filtered = sorted.filter { it in low..high }
+        return if (filtered.isNotEmpty()) filtered else sorted
     }
 
     private fun median(values: List<Float>): Float {
         val sorted = values.sorted()
         val mid = sorted.size / 2
         return if (sorted.size % 2 == 0) (sorted[mid - 1] + sorted[mid]) / 2f else sorted[mid]
+    }
+
+    private fun roundToStep(value: Float, step: Float): Float =
+        ((value / step).toInt() * step)
+
+    internal data class AudioTrackInfo(
+        val index: Int,
+        val format: MediaFormat,
+        val mime: String,
+        val sampleRate: Int,
+        val channels: Int,
+        val durationMs: Long,
+    )
+
+    internal fun selectAudioTrack(extractor: MediaExtractor): AudioTrackInfo? {
+        for (i in 0 until extractor.trackCount) {
+            val fmt = extractor.getTrackFormat(i)
+            val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
+            if (mime.startsWith("audio/")) {
+                extractor.selectTrack(i)
+                val sr = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
+                val ch = if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                    fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+                } else 1
+                val durUs = if (fmt.containsKey(MediaFormat.KEY_DURATION)) fmt.getLong(MediaFormat.KEY_DURATION) else 0L
+                return AudioTrackInfo(i, fmt, mime, sr, ch, durUs / 1000L)
+            }
+        }
+        return null
     }
 }
