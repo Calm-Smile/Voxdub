@@ -62,7 +62,7 @@ val SUPPORTED_TRANSLATION_LANGUAGES = listOf(
  */
 class OfflineVoiceTranslator(private val context: Context) {
     private val appContext = context.applicationContext
-    private val modelManager = RemoteModelManager.getInstance()
+    private val modelManager: RemoteModelManager by lazy { RemoteModelManager.getInstance() }
     private var speechRecognizer: SpeechRecognizer? = null
     private var activeTranslator: Translator? = null
     private var activePair: Pair<String, String>? = null
@@ -71,7 +71,9 @@ class OfflineVoiceTranslator(private val context: Context) {
     private var utteranceStartMs = 0L
 
     private val _state = MutableStateFlow(
-        TranslatorState(speechAvailable = SpeechRecognizer.isRecognitionAvailable(appContext))
+        TranslatorState(
+            speechAvailable = runCatching { SpeechRecognizer.isRecognitionAvailable(appContext) }.getOrDefault(false)
+        )
     )
     val state: StateFlow<TranslatorState> = _state.asStateFlow()
 
