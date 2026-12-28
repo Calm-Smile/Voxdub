@@ -134,4 +134,19 @@ class SubtitleParserTest {
         assertEquals("ケンジ", track.cues[0].speakerLabel)
         assertFalse(track.cues[0].isRtl)
     }
+
+    @Test
+    fun assignsDistinctVoicesToDifferentSpeakers() {
+        val voices = listOf(
+            com.example.engine.audio.TtsVoiceInfo("ar-xa-x-ard-local", "Arabic (ARD)", "ar-XA", "ar", true, true, 400, true, "male"),
+            com.example.engine.audio.TtsVoiceInfo("ar-xa-x-arc-local", "Arabic (ARC)", "ar-XA", "ar", true, true, 400, true, "female"),
+        )
+        val speakers = listOf(
+            com.example.data.db.SpeakerProfileEntity(projectId = 1, label = "الراوي", colorHex = "#F59E0B", pitchMultiplier = 0.95f, rateMultiplier = 0.97f, tonePreset = "WARM_NARRATOR", cueCount = 2),
+            com.example.data.db.SpeakerProfileEntity(projectId = 1, label = "سارة", colorHex = "#14B8A6", pitchMultiplier = 1.09f, rateMultiplier = 1.02f, tonePreset = "BRIGHT_CLEAR", cueCount = 2),
+        )
+        val assigned = com.example.engine.audio.TtsDubEngine.assignDistinctVoices(speakers, voices, "ar", offlineOnly = true)
+        assertEquals("ar-xa-x-ard-local", assigned[0].voiceName)
+        assertEquals("ar-xa-x-arc-local", assigned[1].voiceName)
+    }
 }

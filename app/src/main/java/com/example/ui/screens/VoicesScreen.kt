@@ -81,6 +81,7 @@ fun VoicesScreen(
     onPreviewSpeaker: (SpeakerProfileEntity, String) -> Unit,
     onPreviewText: (String, Float, Float, String?, Boolean) -> Unit,
     onRefreshVoices: () -> Unit,
+    onAutoAssignDistinctVoices: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -137,17 +138,46 @@ fun VoicesScreen(
                                 maxLines = 3,
                             )
                         }
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             val harakatCount = ArabicTextUtils.countHarakatMarks(arabicTestText)
-                            Text("$harakatCount ${s.harakatCountSuffix}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(onClick = { onPreviewText(arabicTestText, 1.0f, 1.0f, null, false) }, modifier = Modifier.testTag("preview_stripped_arabic")) {
-                                    Text(s.noHarakatBtn)
+                            Text(
+                                text = "$harakatCount ${s.harakatCountSuffix}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.secondary,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                OutlinedButton(
+                                    onClick = { onPreviewText(arabicTestText, 1.0f, 1.0f, null, false) },
+                                    modifier = Modifier.weight(1f).testTag("preview_stripped_arabic"),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                ) {
+                                    Text(
+                                        text = s.noHarakatBtn,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
                                 }
-                                Button(onClick = { onPreviewText(arabicTestText, 1.0f, 1.0f, null, true) }, modifier = Modifier.testTag("preview_with_harakat")) {
+                                Button(
+                                    onClick = { onPreviewText(arabicTestText, 1.0f, 1.0f, null, true) },
+                                    modifier = Modifier.weight(1f).testTag("preview_with_harakat"),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                ) {
                                     Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text(s.withHarakatBtn)
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = s.withHarakatBtn,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
                                 }
                             }
                         }
@@ -156,15 +186,57 @@ fun VoicesScreen(
             }
 
             item {
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = if (state.activeProject != null) "${s.detectedSpeakers} • ${state.activeProject.title}" else s.detectedSpeakers,
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Text("${state.activeSpeakers.size} ${s.profilesSuffix}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = if (state.activeProject != null) "${s.detectedSpeakers} • ${state.activeProject.title}" else s.detectedSpeakers,
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text("${state.activeSpeakers.size} ${s.profilesSuffix}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    val targetLang = state.activeProject?.languageCode?.ifBlank { state.settings.translateTargetLang }
+                        ?: state.settings.translateTargetLang
+                    val matchingLangVoicesCount = state.ttsState.voices.count {
+                        it.languageCode.equals(targetLang, ignoreCase = true) && (!state.settings.offlineVoicesOnly || it.isOffline)
+                    }
+                    if (state.activeSpeakers.size >= 2) {
+                        FilledTonalButton(
+                            onClick = onAutoAssignDistinctVoices,
+                            modifier = Modifier.fillMaxWidth().testTag("auto_assign_voices_button"),
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Icon(Icons.Rounded.SettingsVoice, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(s.autoDistinctVoicesBtn, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = if (matchingLangVoicesCount <= 1 && state.activeSpeakers.size >= 2) {
+                            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)
+                        } else {
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = if (matchingLangVoicesCount <= 1 && state.activeSpeakers.size >= 2) s.singleVoiceWarning else s.voiceRealismTip,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            if (state.settings.offlineVoicesOnly) {
+                                Text(
+                                    text = s.enableOnlineHint,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                        }
+                    }
                 }
             }
 

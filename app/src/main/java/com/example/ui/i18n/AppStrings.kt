@@ -140,6 +140,21 @@ data class AppStrings(
     val harakatHiddenBadge: String,
     val windowSuffix: String,
     val sampleArabic: String,
+    // New: Fullscreen, Subtitle Style, Voice Realism
+    val fullscreenEnter: String,
+    val fullscreenExit: String,
+    val rotateScreen: String,
+    val subtitleStyleTitle: String,
+    val subtitleSizeLabel: String,
+    val subtitleTextColorLabel: String,
+    val subtitleBgColorLabel: String,
+    val subtitleBgOpacityLabel: String,
+    val subtitlePreviewLabel: String,
+    val subtitleStyleGroup: String,
+    val autoDistinctVoicesBtn: String,
+    val voiceRealismTip: String,
+    val singleVoiceWarning: String,
+    val enableOnlineHint: String,
 )
 
 val EnglishStrings = AppStrings(
@@ -275,6 +290,20 @@ val EnglishStrings = AppStrings(
     harakatHiddenBadge = "Harakat Hidden",
     windowSuffix = "window",
     sampleArabic = "مَرْحَبًا بِكُمْ فِي فُوكْس دَابْ، مُشَغِّلُ الْفِيدْيُو الذَّكِيُّ بِالتَّشْكِيلِ الْكَامِلِ.",
+    fullscreenEnter = "Enter fullscreen",
+    fullscreenExit = "Exit fullscreen",
+    rotateScreen = "Rotate screen",
+    subtitleStyleTitle = "Subtitle Style",
+    subtitleSizeLabel = "Font Size",
+    subtitleTextColorLabel = "Text Color",
+    subtitleBgColorLabel = "Background Color",
+    subtitleBgOpacityLabel = "Background Opacity",
+    subtitlePreviewLabel = "Live Preview",
+    subtitleStyleGroup = "Subtitle Appearance",
+    autoDistinctVoicesBtn = "Auto-Match Distinct Voices",
+    voiceRealismTip = "VoxDub uses your device's installed TTS voices. Download Google's enhanced offline voice packs (or turn off Strict Offline Only in Settings) for much more natural, human-sounding speech.",
+    singleVoiceWarning = "Only 1 voice pack is installed for this language, so speakers can only differ by subtle pitch/speed until another voice pack is added.",
+    enableOnlineHint = "Tip: Turn off 'Strict Offline Voices Only' in Settings to unlock higher-quality HD voices when connected.",
 )
 
 val ArabicStrings = AppStrings(
@@ -410,6 +439,20 @@ val ArabicStrings = AppStrings(
     harakatHiddenBadge = "التشكيل مخفي",
     windowSuffix = "ثانية",
     sampleArabic = "مَرْحَبًا بِكُمْ فِي فُوكْس دَابْ، مُشَغِّلُ الْفِيدْيُو الذَّكِيُّ بِالتَّشْكِيلِ الْكَامِلِ.",
+    fullscreenEnter = "ملء الشاشة",
+    fullscreenExit = "خروج من ملء الشاشة",
+    rotateScreen = "تدوير الشاشة",
+    subtitleStyleTitle = "مظهر الترجمة",
+    subtitleSizeLabel = "حجم الخط",
+    subtitleTextColorLabel = "لون النص",
+    subtitleBgColorLabel = "لون الخلفية",
+    subtitleBgOpacityLabel = "شفافية الخلفية",
+    subtitlePreviewLabel = "معاينة مباشرة",
+    subtitleStyleGroup = "إعدادات مظهر الترجمة",
+    autoDistinctVoicesBtn = "توزيع أصوات مختلفة تلقائيًا",
+    voiceRealismTip = "يعتمد التطبيق على أصوات TTS المثبتة على جهازك. حمّل حزم الصوت المحسّنة (أو أوقف خيار الأصوات المحلية فقط) للحصول على نطق أكثر واقعية وطبيعية.",
+    singleVoiceWarning = "توجد حزمة صوت واحدة فقط لهذه اللغة على جهازك، لذلك لن يختلف المتحدثون إلا في النبرة والسرعة حتى تثبّت حزمًا إضافية.",
+    enableOnlineHint = "نصيحة: أوقف خيار «الأصوات المحلية فقط» في الإعدادات لتجربة الأصوات عالية الجودة عند توفر الإنترنت.",
 )
 
 val LocalAppStrings = staticCompositionLocalOf { EnglishStrings }

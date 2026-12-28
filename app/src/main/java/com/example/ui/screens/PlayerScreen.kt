@@ -1,18 +1,25 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
 import android.view.TextureView
 import android.view.ViewGroup
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -43,17 +50,22 @@ import androidx.compose.material.icons.rounded.CenterFocusStrong
 import androidx.compose.material.icons.rounded.ClosedCaption
 import androidx.compose.material.icons.rounded.ClosedCaptionDisabled
 import androidx.compose.material.icons.rounded.Forward5
+import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Replay5
+import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.Translate
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
@@ -61,6 +73,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -69,6 +82,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -81,42 +95,53 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import coil.compose.AsyncImage
 import com.example.R
+import com.example.data.preferences.UserSettings
 import com.example.engine.subtitle.ArabicTextUtils
 import com.example.engine.translate.SUPPORTED_TRANSLATION_LANGUAGES
 import com.example.ui.PlaybackMode
 import com.example.ui.VoxDubUiState
 import com.example.ui.components.SpeakerPill
 import com.example.ui.components.SubtitleCueCard
+import com.example.ui.components.SubtitleStyleControls
 import com.example.ui.components.VoiceWaveformVisualizer
 import com.example.ui.components.formatShortTime
 import com.example.ui.components.formatTimecode
 import com.example.ui.components.parseSpeakerColor
+import com.example.ui.components.parseSubtitleColor
 import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.theme.ArabicSubtitleStyle
 import kotlinx.coroutines.delay
 import java.util.Locale
 
 @OptIn(UnstableApi::class)
+@kotlin.OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PlayerScreen(
     state: VoxDubUiState,
@@ -138,9 +163,13 @@ fun PlayerScreen(
     onStartVoiceTranslate: () -> Unit,
     onStopVoiceTranslate: () -> Unit,
     onAnalyzePitch: () -> Unit,
+    isFullscreen: Boolean = false,
+    onFullscreenChange: (Boolean) -> Unit = {},
+    onUpdateSettings: ((UserSettings) -> UserSettings) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val view = LocalView.current
     val s = LocalAppStrings.current
     val project = state.activeProject
     val hasRealVideo = project != null && project.uriString.isNotBlank()
@@ -149,6 +178,41 @@ fun PlayerScreen(
     var positionMs by remember(project?.id) { mutableLongStateOf(project?.lastPositionMs ?: 0L) }
     var durationMs by remember(project?.id) { mutableLongStateOf(project?.durationMs ?: 0L) }
     var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
+    var showStyleSheet by remember { mutableStateOf(false) }
+    var showFullscreenControls by remember { mutableStateOf(true) }
+    var isLandscapeLocked by remember { mutableStateOf(false) }
+
+    BackHandler(enabled = isFullscreen) {
+        onFullscreenChange(false)
+    }
+
+    // Immersive system bars & orientation management for fullscreen video
+    DisposableEffect(isFullscreen, isLandscapeLocked) {
+        val activity = context.findActivity()
+        val window = activity?.window
+        if (window != null) {
+            val controller = WindowCompat.getInsetsController(window, view)
+            if (isFullscreen) {
+                controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsetsCompat.Type.systemBars())
+                activity.requestedOrientation = if (isLandscapeLocked) {
+                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                } else {
+                    ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                }
+            } else {
+                controller.show(WindowInsetsCompat.Type.systemBars())
+                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                isLandscapeLocked = false
+            }
+        }
+        onDispose {
+            if (isFullscreen && window != null) {
+                WindowCompat.getInsetsController(window, view).show(WindowInsetsCompat.Type.systemBars())
+                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
+        }
+    }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -293,137 +357,187 @@ fun PlayerScreen(
         }
     }
 
-    Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-        if (project == null) {
-            NoVideoSelectedState(
-                onImportVideo = onImportVideo,
-                onLoadArabicDemo = onLoadArabicDemo,
-            )
-        } else {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .widthIn(max = 820.dp)
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                // Video viewport with pixel-accurate OCR crop band using BoxWithConstraints
-                BoxWithConstraints(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(16f / 9f)
-                        .clip(MaterialTheme.shapes.large)
-                        .background(Color(0xFF070A0F))
-                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.large),
-                ) {
-                    val viewportHeight = maxHeight
+    // User-customizable subtitle overlay style colors
+    val subTextColor = remember(state.settings.subtitleTextColorHex) {
+        parseSubtitleColor(state.settings.subtitleTextColorHex, Color.White)
+    }
+    val subBgColor = remember(state.settings.subtitleBgColorHex, state.settings.subtitleBgOpacity) {
+        parseSubtitleColor(state.settings.subtitleBgColorHex, Color(0xFF0B0F15))
+            .copy(alpha = state.settings.subtitleBgOpacity.coerceIn(0f, 1f))
+    }
 
-                    if (hasRealVideo) {
-                        AndroidView(
-                            factory = { ctx ->
-                                TextureView(ctx).apply {
-                                    layoutParams = ViewGroup.LayoutParams(
-                                        ViewGroup.LayoutParams.MATCH_PARENT,
-                                        ViewGroup.LayoutParams.MATCH_PARENT,
-                                    )
-                                    exoPlayer.setVideoTextureView(this)
-                                    textureViewRef = this
-                                }
-                            },
-                            update = { tv ->
-                                textureViewRef = tv
-                                exoPlayer.setVideoTextureView(tv)
-                            },
-                            modifier = Modifier.fillMaxSize(),
+    val renderStyledSubtitle: @Composable (com.example.data.db.SubtitleCueEntity, Modifier) -> Unit = { cue, subMod ->
+        val dir = if (cue.isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
+        Surface(
+            color = subBgColor,
+            shape = RoundedCornerShape(10.dp),
+            modifier = subMod,
+        ) {
+            CompositionLocalProvider(LocalLayoutDirection provides dir) {
+                Text(
+                    text = if (state.settings.preserveArabicHarakat) cue.text
+                    else ArabicTextUtils.stripHarakat(cue.text),
+                    style = ArabicSubtitleStyle.copy(
+                        fontSize = state.settings.subtitleFontSizeSp.sp,
+                        lineHeight = (state.settings.subtitleFontSizeSp * 1.48f).sp,
+                        shadow = if (state.settings.subtitleBgOpacity < 0.35f) {
+                            Shadow(color = Color.Black, offset = Offset(0f, 2f), blurRadius = 6f)
+                        } else null,
+                    ),
+                    color = subTextColor,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                )
+            }
+        }
+    }
+
+    val videoViewportContent: @Composable (Modifier) -> Unit = { viewportModifier ->
+        BoxWithConstraints(
+            modifier = viewportModifier
+                .background(Color(0xFF070A0F))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    enabled = isFullscreen,
+                ) {
+                    showFullscreenControls = !showFullscreenControls
+                },
+        ) {
+            val viewportHeight = maxHeight
+
+            if (hasRealVideo) {
+                AndroidView(
+                    factory = { ctx ->
+                        TextureView(ctx).apply {
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                            )
+                            exoPlayer.setVideoTextureView(this)
+                            textureViewRef = this
+                        }
+                    },
+                    update = { tv ->
+                        textureViewRef = tv
+                        exoPlayer.setVideoTextureView(tv)
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                val previewPainter = if (LocalInspectionMode.current) {
+                    painterResource(R.drawable.img_player_standby)
+                } else null
+                AsyncImage(
+                    model = R.drawable.img_player_standby,
+                    contentDescription = "Script voice dubbing stage",
+                    placeholder = previewPainter,
+                    error = previewPainter,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Brush.verticalGradient(listOf(Color(0x88070A0F), Color(0xCC070A0F)))),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.padding(20.dp),
+                    ) {
+                        VoiceWaveformVisualizer(
+                            isActive = isPlaying || state.ttsState.isSpeaking,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.width(180.dp).height(34.dp),
                         )
-                    } else {
-                        val previewPainter = if (LocalInspectionMode.current) {
-                            painterResource(R.drawable.img_player_standby)
-                        } else null
-                        AsyncImage(
-                            model = R.drawable.img_player_standby,
-                            contentDescription = "Script voice dubbing stage",
-                            placeholder = previewPainter,
-                            error = previewPainter,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize(),
+                        Text(
+                            text = project?.title.orEmpty(),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = Color(0xFFF8FAFC),
                         )
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(Brush.verticalGradient(listOf(Color(0x88070A0F), Color(0xCC070A0F)))),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                                modifier = Modifier.padding(20.dp),
-                            ) {
-                                VoiceWaveformVisualizer(
-                                    isActive = isPlaying || state.ttsState.isSpeaking,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.width(180.dp).height(34.dp),
-                                )
-                                Text(
-                                    text = project.title,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = Color(0xFFF8FAFC),
-                                )
-                                if (activeCue != null) {
-                                    val dir = if (activeCue.isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
-                                    CompositionLocalProvider(LocalLayoutDirection provides dir) {
-                                        Text(
-                                            text = if (state.settings.preserveArabicHarakat) activeCue.text
-                                            else ArabicTextUtils.stripHarakat(activeCue.text),
-                                            style = if (activeCue.isRtl) ArabicSubtitleStyle else MaterialTheme.typography.bodyLarge,
-                                            color = Color(0xFFFFE0A6),
-                                            textAlign = TextAlign.Center,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                } else {
-                                    Text(
-                                        text = s.tapPlayDemoHint,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = Color(0xFFCBD5E1),
-                                        textAlign = TextAlign.Center,
-                                    )
-                                }
-                            }
+                        if (activeCue != null) {
+                            renderStyledSubtitle(activeCue, Modifier.padding(horizontal = 8.dp))
+                        } else {
+                            Text(
+                                text = s.tapPlayDemoHint,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFFCBD5E1),
+                                textAlign = TextAlign.Center,
+                            )
                         }
                     }
+                }
+            }
 
-                    // Top viewport HUD
+            // Top viewport HUD (always shown in normal mode; tap-toggled in fullscreen)
+            AnimatedVisibility(
+                visible = !isFullscreen || showFullscreenControls,
+                modifier = Modifier.align(Alignment.TopCenter),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(
+                            if (isFullscreen) Brush.verticalGradient(listOf(Color(0xCC070A0F), Color.Transparent))
+                            else Brush.verticalGradient(listOf(Color.Transparent, Color.Transparent))
+                        )
+                        .padding(horizontal = 10.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (state.ttsState.isSpeaking) {
+                        Surface(shape = RoundedCornerShape(50), color = Color(0xCC0B0F15)) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.VolumeDown,
+                                    contentDescription = "Audio ducked",
+                                    tint = MaterialTheme.colorScheme.secondary,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Text(
+                                    text = "${state.ttsState.lastSpeakerLabel} ${s.speakingSuffix}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xFFF8FAFC),
+                                )
+                            }
+                        }
+                    } else if (isFullscreen && project != null) {
+                        Text(
+                            text = project.title,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = Color(0xFFF8FAFC),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f).padding(end = 8.dp),
+                        )
+                    } else {
+                        Spacer(modifier = Modifier.width(1.dp))
+                    }
+
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        if (state.ttsState.isSpeaking) {
-                            Surface(shape = RoundedCornerShape(50), color = Color(0xCC0B0F15)) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Rounded.VolumeDown,
-                                        contentDescription = "Audio ducked",
-                                        tint = MaterialTheme.colorScheme.secondary,
-                                        modifier = Modifier.size(14.dp),
-                                    )
-                                    Text(
-                                        text = "${state.ttsState.lastSpeakerLabel} ${s.speakingSuffix}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = Color(0xFFF8FAFC),
-                                    )
-                                }
-                            }
-                        } else {
-                            Spacer(modifier = Modifier.width(1.dp))
+                        IconButton(
+                            onClick = { showStyleSheet = true },
+                            colors = IconButtonDefaults.iconButtonColors(
+                                containerColor = Color(0xB30B0F15),
+                                contentColor = Color(0xFFCBD5E1),
+                            ),
+                            modifier = Modifier.testTag("subtitle_style_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Tune,
+                                contentDescription = s.subtitleStyleTitle,
+                                modifier = Modifier.size(20.dp),
+                            )
                         }
-
                         IconButton(
                             onClick = onToggleOverlay,
                             colors = IconButtonDefaults.iconButtonColors(
@@ -438,54 +552,188 @@ fun PlayerScreen(
                                 modifier = Modifier.size(20.dp),
                             )
                         }
-                    }
-
-                    // Exact-geometry Screen OCR crop band matching bitmap pixel fractions 1:1
-                    if (state.playbackMode == PlaybackMode.SCREEN_OCR) {
-                        val topFrac = state.settings.ocrCropTopFraction.coerceIn(0.05f, 0.90f)
-                        val bottomFrac = state.settings.ocrCropBottomFraction.coerceIn(topFrac + 0.08f, 1.0f)
-                        val bandTop = viewportHeight * topFrac
-                        val bandHeight = (viewportHeight * (bottomFrac - topFrac)).coerceAtLeast(24.dp)
-                        Surface(
-                            color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.14f),
-                            shape = RoundedCornerShape(6.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .offset(y = bandTop)
-                                .height(bandHeight)
-                                .padding(horizontal = 4.dp)
-                                .border(1.5.dp, MaterialTheme.colorScheme.secondary, RoundedCornerShape(6.dp)),
-                        ) {
-                            Box(contentAlignment = Alignment.TopEnd, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)) {
-                                Text(
-                                    text = if (state.ocrActive) "${s.ocrScanningPrefix} (${state.ocrFramesScanned})" else s.ocrCropBadge,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.secondary,
+                        if (isFullscreen) {
+                            IconButton(
+                                onClick = { isLandscapeLocked = !isLandscapeLocked },
+                                colors = IconButtonDefaults.iconButtonColors(
+                                    containerColor = Color(0xB30B0F15),
+                                    contentColor = if (isLandscapeLocked) MaterialTheme.colorScheme.secondary else Color(0xFFCBD5E1),
+                                ),
+                                modifier = Modifier.testTag("rotate_fullscreen_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ScreenRotation,
+                                    contentDescription = s.rotateScreen,
+                                    modifier = Modifier.size(20.dp),
                                 )
                             }
                         }
-                    }
-
-                    if (hasRealVideo && state.settings.showSubtitlesOverlay && activeCue != null) {
-                        Surface(
-                            color = Color(0xCC0B0F15),
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.align(Alignment.BottomCenter).padding(12.dp),
+                        IconButton(
+                            onClick = {
+                                showFullscreenControls = true
+                                onFullscreenChange(!isFullscreen)
+                            },
+                            colors = IconButtonDefaults.iconButtonColors(
+                                containerColor = Color(0xB30B0F15),
+                                contentColor = Color(0xFFF8FAFC),
+                            ),
+                            modifier = Modifier.testTag("toggle_fullscreen_button"),
                         ) {
-                            val dir = if (activeCue.isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
-                            CompositionLocalProvider(LocalLayoutDirection provides dir) {
-                                Text(
-                                    text = if (state.settings.preserveArabicHarakat) activeCue.text
-                                    else ArabicTextUtils.stripHarakat(activeCue.text),
-                                    style = if (activeCue.isRtl) ArabicSubtitleStyle else MaterialTheme.typography.bodyLarge,
-                                    color = Color(0xFFF8FAFC),
-                                    textAlign = TextAlign.Center,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                )
-                            }
+                            Icon(
+                                imageVector = if (isFullscreen) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
+                                contentDescription = if (isFullscreen) s.fullscreenExit else s.fullscreenEnter,
+                                modifier = Modifier.size(22.dp),
+                            )
                         }
                     }
                 }
+            }
+
+            // Exact-geometry Screen OCR crop band matching bitmap pixel fractions 1:1
+            if (state.playbackMode == PlaybackMode.SCREEN_OCR) {
+                val topFrac = state.settings.ocrCropTopFraction.coerceIn(0.05f, 0.90f)
+                val bottomFrac = state.settings.ocrCropBottomFraction.coerceIn(topFrac + 0.08f, 1.0f)
+                val bandTop = viewportHeight * topFrac
+                val bandHeight = (viewportHeight * (bottomFrac - topFrac)).coerceAtLeast(24.dp)
+                Surface(
+                    color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .offset(y = bandTop)
+                        .height(bandHeight)
+                        .padding(horizontal = 4.dp)
+                        .border(1.5.dp, MaterialTheme.colorScheme.secondary, RoundedCornerShape(6.dp)),
+                ) {
+                    Box(contentAlignment = Alignment.TopEnd, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)) {
+                        Text(
+                            text = if (state.ocrActive) "${s.ocrScanningPrefix} (${state.ocrFramesScanned})" else s.ocrCropBadge,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary,
+                        )
+                    }
+                }
+            }
+
+            // Live styled subtitle overlay
+            if (hasRealVideo && state.settings.showSubtitlesOverlay && activeCue != null) {
+                renderStyledSubtitle(
+                    activeCue,
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(
+                            horizontal = 16.dp,
+                            vertical = if (isFullscreen && showFullscreenControls) 92.dp else 14.dp,
+                        ),
+                )
+            }
+
+            // Fullscreen bottom transport controls overlay
+            if (isFullscreen) {
+                AnimatedVisibility(
+                    visible = showFullscreenControls,
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xD9070A0F))))
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                    ) {
+                        Slider(
+                            value = positionMs.toFloat().coerceIn(0f, durationMs.coerceAtLeast(1L).toFloat()),
+                            onValueChange = { seekTo(it.toLong()) },
+                            valueRange = 0f..durationMs.coerceAtLeast(1L).toFloat(),
+                            colors = SliderDefaults.colors(
+                                thumbColor = MaterialTheme.colorScheme.primary,
+                                activeTrackColor = MaterialTheme.colorScheme.primary,
+                                inactiveTrackColor = Color(0x66FFFFFF),
+                            ),
+                            modifier = Modifier.testTag("fullscreen_video_scrubber"),
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(formatTimecode(positionMs), style = MaterialTheme.typography.labelSmall, color = Color(0xFFF8FAFC))
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                IconButton(onClick = { seekTo(positionMs - 5_000L) }) {
+                                    Icon(Icons.Rounded.Replay5, contentDescription = s.back5s, tint = Color(0xFFF8FAFC))
+                                }
+                                FilledIconButton(
+                                    onClick = togglePlay,
+                                    shape = CircleShape,
+                                    colors = IconButtonDefaults.filledIconButtonColors(
+                                        containerColor = MaterialTheme.colorScheme.primary,
+                                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                                    ),
+                                    modifier = Modifier.size(50.dp).testTag("fullscreen_play_pause_button"),
+                                ) {
+                                    Icon(
+                                        imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                        contentDescription = if (isPlaying) s.pause else s.play,
+                                        modifier = Modifier.size(28.dp),
+                                    )
+                                }
+                                IconButton(onClick = { seekTo(positionMs + 5_000L) }) {
+                                    Icon(Icons.Rounded.Forward5, contentDescription = s.forward5s, tint = Color(0xFFF8FAFC))
+                                }
+                            }
+                            Text(formatShortTime(durationMs), style = MaterialTheme.typography.labelSmall, color = Color(0xFFF8FAFC))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showStyleSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showStyleSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 8.dp)
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(s.subtitleStyleTitle, style = MaterialTheme.typography.titleLarge)
+                SubtitleStyleControls(
+                    settings = state.settings,
+                    onUpdateSettings = onUpdateSettings,
+                    showPreview = true,
+                )
+            }
+        }
+    }
+
+    Box(modifier = modifier.fillMaxSize(), contentAlignment = if (isFullscreen) Alignment.Center else Alignment.TopCenter) {
+        if (project == null) {
+            NoVideoSelectedState(
+                onImportVideo = onImportVideo,
+                onLoadArabicDemo = onLoadArabicDemo,
+            )
+        } else if (isFullscreen) {
+            videoViewportContent(Modifier.fillMaxSize())
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .widthIn(max = 820.dp)
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                videoViewportContent(
+                    Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(16f / 9f)
+                        .clip(MaterialTheme.shapes.large)
+                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.large)
+                )
 
                 // Transport Scrubber + Controls
                 Surface(
@@ -937,4 +1185,10 @@ private fun NoVideoSelectedState(
             }
         }
     }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }

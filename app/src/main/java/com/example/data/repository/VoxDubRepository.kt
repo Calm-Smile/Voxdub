@@ -44,6 +44,8 @@ class VoxDubRepository(
         projectId: Long,
         subtitleUri: Uri,
         preserveHarakat: Boolean,
+        availableVoices: List<com.example.engine.audio.TtsVoiceInfo> = emptyList(),
+        offlineOnly: Boolean = true,
     ): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
             val fileName = queryDisplayName(subtitleUri)
@@ -55,7 +57,7 @@ class VoxDubRepository(
                 error("No valid timed cues found. Supported formats: SRT, VTT, ASS/SSA.")
             }
 
-            val speakers = parsed.speakers.map { sp ->
+            val rawSpeakers = parsed.speakers.map { sp ->
                 SpeakerProfileEntity(
                     projectId = projectId,
                     label = sp.label,
@@ -66,6 +68,12 @@ class VoxDubRepository(
                     cueCount = sp.cueCount,
                 )
             }
+            val speakers = com.example.engine.audio.TtsDubEngine.assignDistinctVoices(
+                speakers = rawSpeakers,
+                availableVoices = availableVoices,
+                languageCode = parsed.primaryLanguage,
+                offlineOnly = offlineOnly,
+            )
             val cues = parsed.cues.map { c ->
                 SubtitleCueEntity(
                     projectId = projectId,
@@ -98,7 +106,11 @@ class VoxDubRepository(
      * and multi-speaker dialogue turns so users can audition TTS & speaker matching immediately
      * without even importing a video file yet.
      */
-    suspend fun createArabicDemoScript(preserveHarakat: Boolean): Long = withContext(Dispatchers.IO) {
+    suspend fun createArabicDemoScript(
+        preserveHarakat: Boolean,
+        availableVoices: List<com.example.engine.audio.TtsVoiceInfo> = emptyList(),
+        offlineOnly: Boolean = true,
+    ): Long = withContext(Dispatchers.IO) {
         val sampleSrt = """
             1
             00:00:00,400 --> 00:00:04,500
@@ -136,7 +148,7 @@ class VoxDubRepository(
                 lastPlayedAtMs = System.currentTimeMillis(),
             )
         )
-        val speakers = parsed.speakers.map { sp ->
+        val rawSpeakers = parsed.speakers.map { sp ->
             SpeakerProfileEntity(
                 projectId = projectId,
                 label = sp.label,
@@ -147,6 +159,12 @@ class VoxDubRepository(
                 cueCount = sp.cueCount,
             )
         }
+        val speakers = com.example.engine.audio.TtsDubEngine.assignDistinctVoices(
+            speakers = rawSpeakers,
+            availableVoices = availableVoices,
+            languageCode = "ar",
+            offlineOnly = offlineOnly,
+        )
         val cues = parsed.cues.map { c ->
             SubtitleCueEntity(
                 projectId = projectId,
@@ -202,13 +220,16 @@ class VoxDubRepository(
         cueTexts: List<String>,
         languageCode: String,
         preserveHarakat: Boolean,
+        availableVoices: List<com.example.engine.audio.TtsVoiceInfo> = emptyList(),
+        offlineOnly: Boolean = true,
     ): Int = withContext(Dispatchers.IO) {
         val uniqueLabels = segments.map { it.speakerLabel }.distinct()
-        val speakers = uniqueLabels.mapIndexed { idx, label ->
+        val rawSpeakers = uniqueLabels.mapIndexed { idx, label ->
             val pitchHz = speakerPitchesHz[label]
             val wantsHigh = (pitchHz ?: 150f) >= 175f
             val baseHz = if (wantsHigh) 195f else 135f
-            val pitchMult = if (pitchHz != null) (pitchHz / baseHz).coerceIn(0.68f, 1.42f) else 1.0f
+            val rawMult = if (pitchHz != null) pitchHz / baseHz else 1.0f
+            val naturalMult = (1f + (rawMult - 1f) * 0.55f).coerceIn(0.82f, 1.22f)
             val tone = when {
                 pitchHz == null -> com.example.engine.subtitle.TonePreset.BALANCED
                 pitchHz < 125f -> com.example.engine.subtitle.TonePreset.DEEP_CALM
@@ -220,13 +241,19 @@ class VoxDubRepository(
                 projectId = projectId,
                 label = label,
                 colorHex = com.example.ui.theme.SpeakerColorsHex[idx % com.example.ui.theme.SpeakerColorsHex.size],
-                pitchMultiplier = ((pitchMult * 50f).toInt() / 50f),
+                pitchMultiplier = ((naturalMult * 50f).toInt() / 50f),
                 rateMultiplier = tone.rateBias,
                 tonePreset = tone.name,
                 estimatedPitchHz = pitchHz,
                 cueCount = segments.count { it.speakerLabel == label },
             )
         }
+        val speakers = com.example.engine.audio.TtsDubEngine.assignDistinctVoicesForced(
+            speakers = rawSpeakers,
+            availableVoices = availableVoices,
+            languageCode = languageCode,
+            offlineOnly = offlineOnly,
+        )
         val cues = segments.mapIndexed { idx, seg ->
             val raw = cueTexts.getOrElse(idx) { "" }.ifBlank {
                 "Segment ${idx + 1} (${seg.speakerLabel})"

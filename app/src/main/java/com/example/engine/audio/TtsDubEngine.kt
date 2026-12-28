@@ -23,6 +23,8 @@ data class TtsVoiceInfo(
     val isOffline: Boolean,
     val isArabic: Boolean,
     val quality: Int,
+    val isHighQuality: Boolean = quality >= Voice.QUALITY_HIGH,
+    val genderHint: String = "neutral", // "male", "female", "neutral"
 )
 
 data class TtsEngineState(
@@ -104,10 +106,23 @@ class TtsDubEngine(context: Context) {
             val lang = locale.language.lowercase(Locale.ROOT)
             val isOffline = !voice.isNetworkConnectionRequired
             val isArabic = lang == "ar"
+            val lowerName = voice.name.lowercase(Locale.ROOT)
+            val gender = inferGenderHint(lowerName)
+            val isNeuralLike = lowerName.contains("neural") ||
+                lowerName.contains("wavenet") ||
+                lowerName.contains("enhanced") ||
+                lowerName.contains("studio") ||
+                voice.quality >= Voice.QUALITY_HIGH
+            val shortTag = lowerName.substringAfter("-x-", "").substringBefore("-local").substringBefore("-network")
+                .takeIf { it.isNotBlank() && it.length <= 6 }
             val label = buildString {
                 append(locale.getDisplayName(Locale.ENGLISH).ifBlank { locale.toLanguageTag() })
-                if (voice.name.contains("female", true) || voice.name.contains("-f-", true)) append(" • Soft/High")
-                else if (voice.name.contains("male", true) || voice.name.contains("-m-", true)) append(" • Deep/Low")
+                if (shortTag != null) append(" (${shortTag.uppercase(Locale.ROOT)})")
+                when (gender) {
+                    "female" -> append(" • Bright/Female")
+                    "male" -> append(" • Deep/Male")
+                }
+                if (isNeuralLike) append(" • HD")
                 append(if (isOffline) " • Offline" else " • Online")
             }
             TtsVoiceInfo(
@@ -118,13 +133,16 @@ class TtsDubEngine(context: Context) {
                 isOffline = isOffline,
                 isArabic = isArabic,
                 quality = voice.quality,
+                isHighQuality = isNeuralLike,
+                genderHint = gender,
             )
         }.sortedWith(
             compareByDescending<TtsVoiceInfo> { it.isArabic }
                 .thenByDescending { it.languageCode == "ja" || it.languageCode == "en" }
                 .thenByDescending { it.isOffline }
+                .thenByDescending { it.isHighQuality }
                 .thenByDescending { it.quality }
-                .thenBy { it.localeTag }
+                .thenBy { it.name }
         )
 
         val hasOfflineArabic = mapped.any { it.isArabic && it.isOffline }
@@ -144,9 +162,9 @@ class TtsDubEngine(context: Context) {
     }
 
     /**
-     * Exact-position subtitle sync trigger with per-cue intonation blending.
-     * Combines the speaker's matched base pitch/rate with that specific cue's analyzed
-     * vocal Hz and RMS energy so emotional/excited lines lift and calm lines soften naturally.
+     * Exact-position subtitle sync trigger with natural per-cue prosody blending and
+     * distinct per-speaker voice fallback so Speaker 1 & Speaker 2 never collapse
+     * onto the exact same voice when multiple voices are installed.
      */
     fun onPlaybackTick(
         positionMs: Long,
@@ -168,24 +186,28 @@ class TtsDubEngine(context: Context) {
 
         if (activeCue.id != lastTriggeredCueId) {
             lastTriggeredCueId = activeCue.id
+            val orderedLabels = speakersByLabel.keys.toList()
+            val speakerIndex = orderedLabels.indexOf(activeCue.speakerLabel).coerceAtLeast(0)
             val speaker = speakersByLabel[activeCue.speakerLabel]
-            val spokenText = if (preserveHarakat) activeCue.text else ArabicTextUtils.stripHarakat(activeCue.text)
+            val rawSpoken = if (preserveHarakat) activeCue.text else ArabicTextUtils.stripHarakat(activeCue.text)
+            val spokenText = prepareTextForNaturalTts(rawSpoken)
             val cueDurationMs = (activeCue.endMs - activeCue.startMs).coerceAtLeast(450L)
 
             val basePitch = speaker?.pitchMultiplier ?: 1.0f
             val baseRate = speaker?.rateMultiplier ?: 1.0f
-            // Subtle per-cue intonation blending when YIN audio profiling analyzed this line
+            // Subtle per-cue intonation blending (kept conservative so TTS never sounds metallic/robotic)
             val cuePitchDelta = if (activeCue.detectedPitchHz != null && speaker?.estimatedPitchHz != null && speaker.estimatedPitchHz > 50f) {
-                ((activeCue.detectedPitchHz / speaker.estimatedPitchHz) - 1f).coerceIn(-0.14f, 0.14f)
+                ((activeCue.detectedPitchHz / speaker.estimatedPitchHz) - 1f).coerceIn(-0.08f, 0.08f)
             } else 0f
-            val finalPitch = (basePitch * (1f + cuePitchDelta)).coerceIn(0.62f, 1.50f)
+            val questionLift = if (spokenText.endsWith("?") || spokenText.endsWith("؟")) 0.03f else 0f
+            val finalPitch = (basePitch * (1f + cuePitchDelta) + questionLift).coerceIn(0.74f, 1.32f)
             val finalRate = if (fitRateToCue) {
                 estimateFitRate(spokenText, cueDurationMs, baseRate)
             } else baseRate
 
             _state.value = _state.value.copy(
                 activeCueId = activeCue.id,
-                lastSpokenText = spokenText,
+                lastSpokenText = rawSpoken,
                 lastSpeakerLabel = activeCue.speakerLabel,
             )
 
@@ -195,6 +217,7 @@ class TtsDubEngine(context: Context) {
                     languageCode = activeCue.languageCode,
                     preferredVoiceName = speaker?.voiceName,
                     preferredLocaleTag = speaker?.localeTag,
+                    speakerIndex = speakerIndex,
                     pitch = finalPitch,
                     rate = finalRate,
                     offlineOnly = offlineOnly,
@@ -209,6 +232,7 @@ class TtsDubEngine(context: Context) {
         text: String,
         speakerLabel: String = "Voice",
         languageCode: String? = null,
+        speakerIndex: Int = 0,
         pitch: Float = 1.0f,
         rate: Float = 1.0f,
         voiceName: String? = null,
@@ -217,17 +241,19 @@ class TtsDubEngine(context: Context) {
         flushQueue: Boolean = true,
     ) {
         val processed = if (preserveHarakat) text else ArabicTextUtils.stripHarakat(text)
-        if (processed.isBlank()) return
+        val naturalText = prepareTextForNaturalTts(processed)
+        if (naturalText.isBlank()) return
         val detectedLang = languageCode ?: ArabicTextUtils.detectLanguageCode(processed)
         _state.value = _state.value.copy(
             lastSpokenText = processed,
             lastSpeakerLabel = speakerLabel,
         )
         speakInternal(
-            text = processed,
+            text = naturalText,
             languageCode = detectedLang,
             preferredVoiceName = voiceName,
             preferredLocaleTag = null,
+            speakerIndex = speakerIndex,
             pitch = pitch,
             rate = rate,
             offlineOnly = offlineOnly,
@@ -240,11 +266,13 @@ class TtsDubEngine(context: Context) {
         sampleText: String,
         offlineOnly: Boolean,
         preserveHarakat: Boolean,
+        speakerIndex: Int = 0,
     ) {
         speakDirect(
             text = sampleText,
             speakerLabel = speaker.label,
             languageCode = ArabicTextUtils.detectLanguageCode(sampleText),
+            speakerIndex = speakerIndex,
             pitch = speaker.pitchMultiplier,
             rate = speaker.rateMultiplier,
             voiceName = speaker.voiceName,
@@ -275,6 +303,7 @@ class TtsDubEngine(context: Context) {
         languageCode: String,
         preferredVoiceName: String?,
         preferredLocaleTag: String?,
+        speakerIndex: Int,
         pitch: Float,
         rate: Float,
         offlineOnly: Boolean,
@@ -287,6 +316,7 @@ class TtsDubEngine(context: Context) {
             languageCode = languageCode,
             preferredVoiceName = preferredVoiceName,
             preferredLocaleTag = preferredLocaleTag,
+            speakerIndex = speakerIndex,
             offlineOnly = offlineOnly,
         )
         if (selectedVoice != null) {
@@ -296,8 +326,9 @@ class TtsDubEngine(context: Context) {
             runCatching { engine.language = targetLocale }
         }
 
-        engine.setPitch(pitch.coerceIn(0.6f, 1.6f))
-        engine.setSpeechRate(rate.coerceIn(0.6f, 1.85f))
+        // Clamp pitch and rate gently to avoid robotic formant distortion
+        engine.setPitch(pitch.coerceIn(0.70f, 1.38f))
+        engine.setSpeechRate(rate.coerceIn(0.72f, 1.65f))
 
         val queueMode = if (flushQueue) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
         val params = Bundle().apply {
@@ -311,6 +342,7 @@ class TtsDubEngine(context: Context) {
         languageCode: String,
         preferredVoiceName: String?,
         preferredLocaleTag: String?,
+        speakerIndex: Int,
         offlineOnly: Boolean,
     ): Voice? {
         if (!preferredVoiceName.isNullOrBlank()) {
@@ -322,27 +354,166 @@ class TtsDubEngine(context: Context) {
         val candidates = rawVoicesByName.values.filter { voice ->
             val langMatches = voice.locale?.language?.equals(languageCode, ignoreCase = true) == true
             langMatches && (!offlineOnly || !voice.isNetworkConnectionRequired)
-        }
+        }.sortedWith(
+            compareByDescending<Voice> { it.quality }
+                .thenByDescending { v ->
+                    val n = v.name.lowercase(Locale.ROOT)
+                    if (n.contains("neural") || n.contains("wavenet") || n.contains("enhanced")) 1 else 0
+                }
+                .thenBy { it.name }
+        )
+
+        if (candidates.isEmpty()) return null
         if (!preferredLocaleTag.isNullOrBlank()) {
-            candidates.firstOrNull { it.locale?.toLanguageTag().equals(preferredLocaleTag, true) }?.let { return it }
+            val localeMatches = candidates.filter { it.locale?.toLanguageTag().equals(preferredLocaleTag, true) }
+            if (localeMatches.isNotEmpty()) {
+                return localeMatches[speakerIndex % localeMatches.size]
+            }
         }
-        return candidates.maxByOrNull { it.quality }
+        // Deterministically pick a different voice per speakerIndex when multiple voices exist!
+        return candidates[speakerIndex % candidates.size]
+    }
+
+    private fun prepareTextForNaturalTts(text: String): String {
+        return text
+            .replace(Regex("\\.{2,}|…"), ", ")
+            .replace(Regex("\\s*[—–]\\s*"), ", ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
     }
 
     private fun estimateFitRate(text: String, durationMs: Long, baseRate: Float): Float {
         val unharakated = ArabicTextUtils.stripHarakat(text)
         val charsPerSec = when {
-            ArabicTextUtils.containsArabic(unharakated) -> 11.0f
+            ArabicTextUtils.containsArabic(unharakated) -> 11.2f
             ArabicTextUtils.detectLanguageCode(unharakated) == "ja" -> 7.2f
             else -> 14.5f
         }
         val estimatedMs = ((unharakated.length / charsPerSec) * 1000f).coerceAtLeast(450f)
         val ratio = estimatedMs / durationMs.toFloat()
-        val adjusted = if (ratio > 1.15f) {
-            (baseRate * ratio.coerceAtMost(1.55f))
+        val adjusted = if (ratio > 1.18f) {
+            (baseRate * ratio.coerceAtMost(1.38f))
         } else {
             baseRate
         }
-        return adjusted.coerceIn(0.75f, 1.75f)
+        return adjusted.coerceIn(0.78f, 1.55f)
+    }
+
+    companion object {
+        internal fun inferGenderHint(lowerVoiceName: String): String = when {
+            lowerVoiceName.contains("female") ||
+                lowerVoiceName.contains("-f-") ||
+                lowerVoiceName.contains("sfg") ||
+                lowerVoiceName.contains("iob") ||
+                lowerVoiceName.contains("tpf") ||
+                lowerVoiceName.contains("tpc") ||
+                lowerVoiceName.contains("arc") ||
+                lowerVoiceName.contains("arz") ||
+                lowerVoiceName.contains("jab") ||
+                lowerVoiceName.contains("jac") -> "female"
+            lowerVoiceName.contains("male") ||
+                lowerVoiceName.contains("-m-") ||
+                lowerVoiceName.contains("sfb") ||
+                lowerVoiceName.contains("iom") ||
+                lowerVoiceName.contains("tpd") ||
+                lowerVoiceName.contains("ard") ||
+                lowerVoiceName.contains("are") ||
+                lowerVoiceName.contains("jad") ||
+                lowerVoiceName.contains("htm") -> "male"
+            else -> "neutral"
+        }
+
+        /**
+         * Assigns distinct, highest-quality voices across speakers whenever multiple voices
+         * exist for [languageCode], matching gender/register hints first and never reusing a
+         * voice already assigned to another speaker unless all voices are exhausted.
+         */
+        fun assignDistinctVoices(
+            speakers: List<SpeakerProfileEntity>,
+            availableVoices: List<TtsVoiceInfo>,
+            languageCode: String,
+            offlineOnly: Boolean = true,
+        ): List<SpeakerProfileEntity> {
+            val pool = availableVoices
+                .filter { v ->
+                    v.languageCode.equals(languageCode, ignoreCase = true) &&
+                        (!offlineOnly || v.isOffline)
+                }
+                .sortedWith(
+                    compareByDescending<TtsVoiceInfo> { it.isHighQuality }
+                        .thenByDescending { it.quality }
+                        .thenBy { it.name }
+                )
+            if (pool.isEmpty()) return speakers
+
+            val usedNames = mutableSetOf<String>()
+            return speakers.mapIndexed { idx, speaker ->
+                val wantsFemale = wantsHigherVoice(speaker, idx)
+                val unused = pool.filterNot { it.name in usedNames }
+                val searchPool = unused.ifEmpty { pool }
+
+                val genderMatched = searchPool.firstOrNull { v ->
+                    if (wantsFemale) v.genderHint == "female" else v.genderHint == "male"
+                }
+                val chosen = genderMatched ?: searchPool[idx % searchPool.size]
+                usedNames.add(chosen.name)
+
+                speaker.copy(
+                    voiceName = speaker.voiceName?.takeIf { existing -> pool.any { it.name == existing } } ?: chosen.name,
+                    localeTag = speaker.localeTag ?: chosen.localeTag,
+                )
+            }
+        }
+
+        fun assignDistinctVoicesForced(
+            speakers: List<SpeakerProfileEntity>,
+            availableVoices: List<TtsVoiceInfo>,
+            languageCode: String,
+            offlineOnly: Boolean = true,
+        ): List<SpeakerProfileEntity> {
+            val pool = availableVoices
+                .filter { v ->
+                    v.languageCode.equals(languageCode, ignoreCase = true) &&
+                        (!offlineOnly || v.isOffline)
+                }
+                .sortedWith(
+                    compareByDescending<TtsVoiceInfo> { it.isHighQuality }
+                        .thenByDescending { it.quality }
+                        .thenBy { it.name }
+                )
+            if (pool.isEmpty()) return speakers
+
+            val usedNames = mutableSetOf<String>()
+            return speakers.mapIndexed { idx, speaker ->
+                val wantsFemale = wantsHigherVoice(speaker, idx)
+                val unused = pool.filterNot { it.name in usedNames }
+                val searchPool = unused.ifEmpty { pool }
+
+                val genderMatched = searchPool.firstOrNull { v ->
+                    if (wantsFemale) v.genderHint == "female" else v.genderHint == "male"
+                }
+                val chosen = genderMatched ?: searchPool[idx % searchPool.size]
+                usedNames.add(chosen.name)
+
+                speaker.copy(
+                    voiceName = chosen.name,
+                    localeTag = chosen.localeTag,
+                )
+            }
+        }
+
+        private fun wantsHigherVoice(speaker: SpeakerProfileEntity, idx: Int): Boolean {
+            if (speaker.estimatedPitchHz != null) return speaker.estimatedPitchHz >= 175f
+            val lower = speaker.label.lowercase(Locale.ROOT)
+            return when {
+                lower.contains("woman") || lower.contains("female") || lower.contains("girl") ||
+                    lower.contains("mom") || lower.contains("mother") || lower.contains("سارة") ||
+                    lower.contains("ليلى") || lower.contains("نورة") || lower.contains("الأم") -> true
+                lower.contains("man") || lower.contains("male") || lower.contains("father") ||
+                    lower.contains("dad") || lower.contains("narrator") || lower.contains("الراوي") ||
+                    lower.contains("عمر") || lower.contains("أحمد") || lower.contains("خالد") -> false
+                else -> idx % 2 == 1
+            }
+        }
     }
 }

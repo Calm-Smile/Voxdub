@@ -30,6 +30,7 @@ import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -79,6 +80,13 @@ fun VoxDubApp(
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: VoxDubRoute.Library.route
     var pendingSubtitleProjectId by remember { mutableStateOf<Long?>(null) }
+    var isFullscreen by remember { mutableStateOf(false) }
+
+    LaunchedEffect(currentRoute) {
+        if (currentRoute != VoxDubRoute.Player.route && isFullscreen) {
+            isFullscreen = false
+        }
+    }
 
     val labelFor: (VoxDubRoute) -> String = { dest ->
         when (dest) {
@@ -132,18 +140,20 @@ fun VoxDubApp(
         }
     }
 
-    if (currentRoute != VoxDubRoute.Library.route) {
+    if (currentRoute != VoxDubRoute.Library.route && !isFullscreen) {
         BackHandler { navigateTab(VoxDubRoute.Library) }
     }
 
+    val activeFullscreen = isFullscreen && currentRoute == VoxDubRoute.Player.route
+
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val useRail = maxWidth >= 600.dp
+        val useRail = maxWidth >= 600.dp && !activeFullscreen
 
         Scaffold(
-            contentWindowInsets = WindowInsets.safeDrawing,
+            contentWindowInsets = if (activeFullscreen) WindowInsets(0) else WindowInsets.safeDrawing,
             containerColor = MaterialTheme.colorScheme.background,
             bottomBar = {
-                if (!useRail) {
+                if (!useRail && !activeFullscreen) {
                     NavigationBar(
                         containerColor = MaterialTheme.colorScheme.surface,
                         tonalElevation = 3.dp,
@@ -269,6 +279,9 @@ fun VoxDubApp(
                                 onStartVoiceTranslate = viewModel::startVoiceTranslation,
                                 onStopVoiceTranslate = viewModel::stopVoiceTranslation,
                                 onAnalyzePitch = viewModel::analyzeActiveProjectPitch,
+                                isFullscreen = activeFullscreen,
+                                onFullscreenChange = { isFullscreen = it },
+                                onUpdateSettings = viewModel::updateSettings,
                             )
                         }
                         composable(VoxDubRoute.Voices.route) {
@@ -279,6 +292,7 @@ fun VoxDubApp(
                                 onPreviewSpeaker = viewModel::previewSpeaker,
                                 onPreviewText = viewModel::previewText,
                                 onRefreshVoices = viewModel::refreshVoices,
+                                onAutoAssignDistinctVoices = viewModel::autoAssignDistinctVoices,
                             )
                         }
                         composable(VoxDubRoute.Settings.route) {

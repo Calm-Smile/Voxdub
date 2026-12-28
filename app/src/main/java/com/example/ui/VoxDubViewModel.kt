@@ -180,8 +180,14 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
 
     fun attachSubtitle(projectId: Long, uri: Uri) {
         viewModelScope.launch {
-            val preserve = uiState.value.settings.preserveArabicHarakat
-            val result = container.repository.attachSubtitleUri(projectId, uri, preserve)
+            val state = uiState.value
+            val result = container.repository.attachSubtitleUri(
+                projectId = projectId,
+                subtitleUri = uri,
+                preserveHarakat = state.settings.preserveArabicHarakat,
+                availableVoices = state.ttsState.voices,
+                offlineOnly = state.settings.offlineVoicesOnly,
+            )
             result.onSuccess { count ->
                 container.ttsEngine.resetSyncCursor()
                 statusBanner.value = "Loaded $count cues. Profiling speaker pitch & tone from video audio…"
@@ -201,8 +207,12 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
 
     fun loadArabicDemoScript(onReady: (Long) -> Unit = {}) {
         viewModelScope.launch {
-            val preserve = uiState.value.settings.preserveArabicHarakat
-            val id = container.repository.createArabicDemoScript(preserve)
+            val state = uiState.value
+            val id = container.repository.createArabicDemoScript(
+                preserveHarakat = state.settings.preserveArabicHarakat,
+                availableVoices = state.ttsState.voices,
+                offlineOnly = state.settings.offlineVoicesOnly,
+            )
             selectedProjectId.value = id
             playbackMode.value = PlaybackMode.SUBTITLE_DUB
             statusBanner.value = "Loaded multi-speaker Arabic harakat studio demo."
@@ -275,11 +285,13 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
                     targetCode = state.settings.translateTargetLang,
                 )
                 val sp = speakersMap[cue.speakerLabel]
+                val spIdx = state.activeSpeakers.indexOfFirst { it.label == cue.speakerLabel }.coerceAtLeast(0)
                 val spoken = translated ?: cue.text
                 container.ttsEngine.speakDirect(
                     text = spoken,
                     speakerLabel = cue.speakerLabel,
                     languageCode = if (translated != null) state.settings.translateTargetLang else cue.languageCode,
+                    speakerIndex = spIdx,
                     pitch = sp?.pitchMultiplier ?: 1.0f,
                     rate = sp?.rateMultiplier ?: 1.0f,
                     voiceName = sp?.voiceName,
@@ -439,6 +451,8 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
                 cueTexts = finalTexts,
                 languageCode = tgtLang,
                 preserveHarakat = state.settings.preserveArabicHarakat,
+                availableVoices = state.ttsState.voices,
+                offlineOnly = state.settings.offlineVoicesOnly,
             )
 
             val summary = when {
@@ -539,13 +553,38 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun previewSpeaker(speaker: SpeakerProfileEntity, sampleText: String) {
-        val settings = uiState.value.settings
+        val state = uiState.value
+        val idx = state.activeSpeakers.indexOfFirst { it.id == speaker.id }.coerceAtLeast(0)
         container.ttsEngine.previewSpeaker(
             speaker = speaker,
             sampleText = sampleText,
-            offlineOnly = settings.offlineVoicesOnly,
-            preserveHarakat = settings.preserveArabicHarakat,
+            offlineOnly = state.settings.offlineVoicesOnly,
+            preserveHarakat = state.settings.preserveArabicHarakat,
+            speakerIndex = idx,
         )
+    }
+
+    fun autoAssignDistinctVoices() {
+        val state = uiState.value
+        val speakers = state.activeSpeakers
+        if (speakers.isEmpty()) return
+        val lang = state.activeProject?.languageCode?.ifBlank { state.settings.translateTargetLang }
+            ?: state.settings.translateTargetLang
+        val updated = com.example.engine.audio.TtsDubEngine.assignDistinctVoicesForced(
+            speakers = speakers,
+            availableVoices = state.ttsState.voices,
+            languageCode = lang,
+            offlineOnly = state.settings.offlineVoicesOnly,
+        )
+        viewModelScope.launch {
+            updated.forEach { container.repository.updateSpeaker(it) }
+            val distinctCount = updated.mapNotNull { it.voiceName }.distinct().size
+            statusBanner.value = if (distinctCount >= speakers.size) {
+                "Assigned $distinctCount distinct voices across ${speakers.size} speakers."
+            } else {
+                "Assigned $distinctCount installed voice(s) for '$lang'. Download more voices in System TTS Settings to make each speaker unique."
+            }
+        }
     }
 
     fun previewText(text: String, pitch: Float = 1.0f, rate: Float = 1.0f, voiceName: String? = null, preserveHarakat: Boolean = true) {

@@ -23,6 +23,10 @@ data class UserSettings(
     val duckVolumePercent: Int = 18,
     val fitSpeechRateToCue: Boolean = true,
     val showSubtitlesOverlay: Boolean = false,
+    val subtitleFontSizeSp: Float = 20f,
+    val subtitleTextColorHex: String = "#FFFFFF",
+    val subtitleBgColorHex: String = "#0B0F15",
+    val subtitleBgOpacity: Float = 0.78f,
     val ocrIntervalMs: Int = 900,
     val ocrCropTopFraction: Float = 0.72f,
     val ocrCropBottomFraction: Float = 0.96f,
@@ -42,6 +46,10 @@ class UserPreferencesRepository(private val context: Context) {
         val DUCK_VOLUME = intPreferencesKey("duck_volume_percent")
         val FIT_RATE = booleanPreferencesKey("fit_speech_rate_to_cue")
         val SHOW_OVERLAY = booleanPreferencesKey("show_subtitles_overlay")
+        val SUBTITLE_FONT_SIZE = floatPreferencesKey("subtitle_font_size_sp")
+        val SUBTITLE_TEXT_COLOR = stringPreferencesKey("subtitle_text_color_hex")
+        val SUBTITLE_BG_COLOR = stringPreferencesKey("subtitle_bg_color_hex")
+        val SUBTITLE_BG_OPACITY = floatPreferencesKey("subtitle_bg_opacity")
         val OCR_INTERVAL = intPreferencesKey("ocr_interval_ms")
         val OCR_TOP = floatPreferencesKey("ocr_crop_top")
         val OCR_BOTTOM = floatPreferencesKey("ocr_crop_bottom")
@@ -51,46 +59,35 @@ class UserPreferencesRepository(private val context: Context) {
         val AUTO_TRANSLATE_SUBS = booleanPreferencesKey("auto_translate_subtitles")
     }
 
+    private fun readSettings(prefs: Preferences): UserSettings = UserSettings(
+        darkTheme = prefs[Keys.DARK_THEME] ?: true,
+        appLanguage = prefs[Keys.APP_LANGUAGE] ?: "en",
+        preserveArabicHarakat = prefs[Keys.PRESERVE_HARAKAT] ?: true,
+        offlineVoicesOnly = prefs[Keys.OFFLINE_ONLY] ?: true,
+        duckOriginalAudio = prefs[Keys.DUCK_AUDIO] ?: true,
+        duckVolumePercent = prefs[Keys.DUCK_VOLUME] ?: 18,
+        fitSpeechRateToCue = prefs[Keys.FIT_RATE] ?: true,
+        showSubtitlesOverlay = prefs[Keys.SHOW_OVERLAY] ?: false,
+        subtitleFontSizeSp = (prefs[Keys.SUBTITLE_FONT_SIZE] ?: 20f).coerceIn(14f, 36f),
+        subtitleTextColorHex = prefs[Keys.SUBTITLE_TEXT_COLOR] ?: "#FFFFFF",
+        subtitleBgColorHex = prefs[Keys.SUBTITLE_BG_COLOR] ?: "#0B0F15",
+        subtitleBgOpacity = (prefs[Keys.SUBTITLE_BG_OPACITY] ?: 0.78f).coerceIn(0f, 1f),
+        ocrIntervalMs = prefs[Keys.OCR_INTERVAL] ?: 900,
+        ocrCropTopFraction = prefs[Keys.OCR_TOP] ?: 0.72f,
+        ocrCropBottomFraction = prefs[Keys.OCR_BOTTOM] ?: 0.96f,
+        ocrScript = prefs[Keys.OCR_SCRIPT] ?: "auto",
+        translateSourceLang = prefs[Keys.SRC_LANG] ?: "en",
+        translateTargetLang = prefs[Keys.TGT_LANG] ?: "ar",
+        autoTranslateSubtitles = prefs[Keys.AUTO_TRANSLATE_SUBS] ?: true,
+    )
+
     val settingsFlow: Flow<UserSettings> = context.dataStore.data.map { prefs ->
-        UserSettings(
-            darkTheme = prefs[Keys.DARK_THEME] ?: true,
-            appLanguage = prefs[Keys.APP_LANGUAGE] ?: "en",
-            preserveArabicHarakat = prefs[Keys.PRESERVE_HARAKAT] ?: true,
-            offlineVoicesOnly = prefs[Keys.OFFLINE_ONLY] ?: true,
-            duckOriginalAudio = prefs[Keys.DUCK_AUDIO] ?: true,
-            duckVolumePercent = prefs[Keys.DUCK_VOLUME] ?: 18,
-            fitSpeechRateToCue = prefs[Keys.FIT_RATE] ?: true,
-            showSubtitlesOverlay = prefs[Keys.SHOW_OVERLAY] ?: false,
-            ocrIntervalMs = prefs[Keys.OCR_INTERVAL] ?: 900,
-            ocrCropTopFraction = prefs[Keys.OCR_TOP] ?: 0.72f,
-            ocrCropBottomFraction = prefs[Keys.OCR_BOTTOM] ?: 0.96f,
-            ocrScript = prefs[Keys.OCR_SCRIPT] ?: "auto",
-            translateSourceLang = prefs[Keys.SRC_LANG] ?: "en",
-            translateTargetLang = prefs[Keys.TGT_LANG] ?: "ar",
-            autoTranslateSubtitles = prefs[Keys.AUTO_TRANSLATE_SUBS] ?: true,
-        )
+        readSettings(prefs)
     }
 
     suspend fun update(transform: (UserSettings) -> UserSettings) {
         context.dataStore.edit { prefs ->
-            val current = UserSettings(
-                darkTheme = prefs[Keys.DARK_THEME] ?: true,
-                appLanguage = prefs[Keys.APP_LANGUAGE] ?: "en",
-                preserveArabicHarakat = prefs[Keys.PRESERVE_HARAKAT] ?: true,
-                offlineVoicesOnly = prefs[Keys.OFFLINE_ONLY] ?: true,
-                duckOriginalAudio = prefs[Keys.DUCK_AUDIO] ?: true,
-                duckVolumePercent = prefs[Keys.DUCK_VOLUME] ?: 18,
-                fitSpeechRateToCue = prefs[Keys.FIT_RATE] ?: true,
-                showSubtitlesOverlay = prefs[Keys.SHOW_OVERLAY] ?: false,
-                ocrIntervalMs = prefs[Keys.OCR_INTERVAL] ?: 900,
-                ocrCropTopFraction = prefs[Keys.OCR_TOP] ?: 0.72f,
-                ocrCropBottomFraction = prefs[Keys.OCR_BOTTOM] ?: 0.96f,
-                ocrScript = prefs[Keys.OCR_SCRIPT] ?: "auto",
-                translateSourceLang = prefs[Keys.SRC_LANG] ?: "en",
-                translateTargetLang = prefs[Keys.TGT_LANG] ?: "ar",
-                autoTranslateSubtitles = prefs[Keys.AUTO_TRANSLATE_SUBS] ?: true,
-            )
-            val updated = transform(current)
+            val updated = transform(readSettings(prefs))
             prefs[Keys.DARK_THEME] = updated.darkTheme
             prefs[Keys.APP_LANGUAGE] = updated.appLanguage
             prefs[Keys.PRESERVE_HARAKAT] = updated.preserveArabicHarakat
@@ -99,6 +96,10 @@ class UserPreferencesRepository(private val context: Context) {
             prefs[Keys.DUCK_VOLUME] = updated.duckVolumePercent.coerceIn(0, 100)
             prefs[Keys.FIT_RATE] = updated.fitSpeechRateToCue
             prefs[Keys.SHOW_OVERLAY] = updated.showSubtitlesOverlay
+            prefs[Keys.SUBTITLE_FONT_SIZE] = updated.subtitleFontSizeSp.coerceIn(14f, 36f)
+            prefs[Keys.SUBTITLE_TEXT_COLOR] = updated.subtitleTextColorHex
+            prefs[Keys.SUBTITLE_BG_COLOR] = updated.subtitleBgColorHex
+            prefs[Keys.SUBTITLE_BG_OPACITY] = updated.subtitleBgOpacity.coerceIn(0f, 1f)
             prefs[Keys.OCR_INTERVAL] = updated.ocrIntervalMs.coerceIn(400, 3000)
             prefs[Keys.OCR_TOP] = updated.ocrCropTopFraction.coerceIn(0.10f, 0.90f)
             prefs[Keys.OCR_BOTTOM] = updated.ocrCropBottomFraction.coerceIn(0.25f, 1.0f)

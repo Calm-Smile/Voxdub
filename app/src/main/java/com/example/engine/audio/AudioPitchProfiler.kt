@@ -114,14 +114,20 @@ class AudioPitchProfiler(private val context: Context) {
             val mixMedianEnergy = if (allEnergies.isNotEmpty()) median(allEnergies) else 0.08f
             val targetLang = cues.firstOrNull()?.languageCode ?: "en"
 
-            val updatedSpeakers = speakers.map { speaker ->
+            val usedVoiceNames = mutableSetOf<String>()
+            val updatedSpeakers = speakers.mapIndexed { idx, speaker ->
                 val rawPitches = speakerPitches[speaker.label].orEmpty()
                 val filteredPitches = removeOutliersIqr(rawPitches)
                 val energies = speakerEnergies[speaker.label].orEmpty()
                 val cpsList = speakerCharRates[speaker.label].orEmpty()
 
                 if (filteredPitches.isEmpty()) {
-                    speaker
+                    val fallbackVoice = pickVoiceForRegister(availableVoices, targetLang, idx % 2 == 1, usedVoiceNames)
+                    if (fallbackVoice != null) usedVoiceNames.add(fallbackVoice.name)
+                    speaker.copy(
+                        voiceName = speaker.voiceName ?: fallbackVoice?.name,
+                        localeTag = speaker.localeTag ?: fallbackVoice?.localeTag,
+                    )
                 } else {
                     val medianPitch = median(filteredPitches)
                     val relEnergy = if (energies.isNotEmpty() && mixMedianEnergy > 0.001f) {
@@ -129,19 +135,20 @@ class AudioPitchProfiler(private val context: Context) {
                     } else 1.0f
                     val avgCps = if (cpsList.isNotEmpty()) median(cpsList) else 13.0f
 
-                    // Pick an offline voice matching the speaker's vocal register if multiple exist
+                    // Pick a distinct offline voice matching the speaker's vocal register
                     val wantsHighVoice = medianPitch >= 175f
-                    val matchedVoice = pickVoiceForRegister(availableVoices, targetLang, wantsHighVoice)
-                    // Calibrate pitch multiplier relative to the chosen voice's natural baseline
+                    val matchedVoice = pickVoiceForRegister(availableVoices, targetLang, wantsHighVoice, usedVoiceNames)
+                    if (matchedVoice != null) usedVoiceNames.add(matchedVoice.name)
+                    // Calibrate pitch multiplier conservatively so voices stay natural, not robotic
                     val voiceBaselineHz = when {
-                        matchedVoice?.name?.contains("female", true) == true ||
-                            matchedVoice?.name?.contains("-f-", true) == true -> 205f
-                        matchedVoice?.name?.contains("male", true) == true ||
-                            matchedVoice?.name?.contains("-m-", true) == true -> 128f
+                        matchedVoice?.genderHint == "female" -> 205f
+                        matchedVoice?.genderHint == "male" -> 128f
                         wantsHighVoice -> 195f
                         else -> 135f
                     }
-                    val pitchMult = (medianPitch / voiceBaselineHz).coerceIn(0.68f, 1.42f)
+                    val rawMult = medianPitch / voiceBaselineHz
+                    // Pull gently toward 1.0 to prevent extreme metallic TTS artifacts
+                    val naturalMult = (1f + (rawMult - 1f) * 0.55f).coerceIn(0.82f, 1.22f)
 
                     // Derive speaking rate from BOTH cue cadence and relative energy
                     val baseCadence = when (targetLang) {
@@ -149,13 +156,13 @@ class AudioPitchProfiler(private val context: Context) {
                         "ar" -> 11.0f
                         else -> 14.0f
                     }
-                    val cadenceRatio = (avgCps / baseCadence).coerceIn(0.82f, 1.28f)
+                    val cadenceRatio = (avgCps / baseCadence).coerceIn(0.88f, 1.18f)
                     val energyNudge = when {
-                        relEnergy > 1.28f -> 0.06f
-                        relEnergy < 0.72f -> -0.06f
+                        relEnergy > 1.28f -> 0.04f
+                        relEnergy < 0.72f -> -0.04f
                         else -> 0f
                     }
-                    val rateMult = (cadenceRatio + energyNudge).coerceIn(0.80f, 1.32f)
+                    val rateMult = (cadenceRatio + energyNudge).coerceIn(0.85f, 1.22f)
 
                     val tone = when {
                         medianPitch < 125f && relEnergy <= 1.05f -> TonePreset.DEEP_CALM
@@ -168,11 +175,11 @@ class AudioPitchProfiler(private val context: Context) {
 
                     speaker.copy(
                         estimatedPitchHz = medianPitch,
-                        pitchMultiplier = roundToStep(pitchMult, 0.02f),
+                        pitchMultiplier = roundToStep(naturalMult, 0.02f),
                         rateMultiplier = roundToStep(rateMult, 0.02f),
                         tonePreset = tone.name,
-                        voiceName = speaker.voiceName ?: matchedVoice?.name,
-                        localeTag = speaker.localeTag ?: matchedVoice?.localeTag,
+                        voiceName = matchedVoice?.name ?: speaker.voiceName,
+                        localeTag = matchedVoice?.localeTag ?: speaker.localeTag,
                     )
                 }
             }
@@ -356,18 +363,21 @@ class AudioPitchProfiler(private val context: Context) {
         voices: List<TtsVoiceInfo>,
         langCode: String,
         wantsHighVoice: Boolean,
+        usedVoiceNames: Set<String> = emptySet(),
     ): TtsVoiceInfo? {
-        val candidates = voices.filter { it.isOffline && it.languageCode.equals(langCode, true) }
-        if (candidates.size < 2) return candidates.firstOrNull()
-        val match = candidates.firstOrNull { v ->
-            val n = v.name.lowercase()
-            if (wantsHighVoice) {
-                n.contains("female") || n.contains("-f-") || n.contains("sfg") || n.contains("ard") || n.contains("ana")
-            } else {
-                n.contains("male") || n.contains("-m-") || n.contains("sfb") || n.contains("ard") || n.contains("omar")
-            }
-        }
-        return match ?: if (wantsHighVoice) candidates.firstOrNull() else candidates.lastOrNull()
+        val candidates = voices
+            .filter { it.isOffline && it.languageCode.equals(langCode, true) }
+            .sortedWith(
+                compareByDescending<TtsVoiceInfo> { it.isHighQuality }
+                    .thenByDescending { it.quality }
+                    .thenBy { it.name }
+            )
+        if (candidates.isEmpty()) return null
+        val unused = candidates.filterNot { it.name in usedVoiceNames }
+        val pool = unused.ifEmpty { candidates }
+        val desiredGender = if (wantsHighVoice) "female" else "male"
+        return pool.firstOrNull { it.genderHint == desiredGender }
+            ?: if (wantsHighVoice) pool.firstOrNull() else pool.lastOrNull()
     }
 
     private fun computeRms(samples: FloatArray): Float = computeFrameRms(samples, 0, samples.size)

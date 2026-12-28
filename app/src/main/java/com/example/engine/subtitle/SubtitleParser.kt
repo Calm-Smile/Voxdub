@@ -10,12 +10,12 @@ enum class TonePreset(
     val rateBias: Float,
 ) {
     BALANCED("Balanced", 1.00f, 1.00f),
-    DEEP_CALM("Deep & Calm", 0.80f, 0.92f),
-    WARM_NARRATOR("Warm Narrator", 0.92f, 0.96f),
-    BRIGHT_CLEAR("Bright & Clear", 1.16f, 1.04f),
-    ENERGETIC("Energetic", 1.10f, 1.12f),
-    SOFT_LOW("Soft & Low", 0.86f, 0.90f),
-    EXPRESSIVE("Expressive", 1.06f, 1.02f),
+    DEEP_CALM("Deep & Calm", 0.89f, 0.94f),
+    WARM_NARRATOR("Warm Narrator", 0.95f, 0.97f),
+    BRIGHT_CLEAR("Bright & Clear", 1.09f, 1.02f),
+    ENERGETIC("Energetic", 1.06f, 1.08f),
+    SOFT_LOW("Soft & Low", 0.92f, 0.93f),
+    EXPRESSIVE("Expressive", 1.03f, 1.01f),
 }
 
 data class ParsedCue(

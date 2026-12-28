@@ -56,6 +56,7 @@ import androidx.compose.ui.unit.dp
 import com.example.data.preferences.UserSettings
 import com.example.engine.translate.SUPPORTED_TRANSLATION_LANGUAGES
 import com.example.ui.VoxDubUiState
+import com.example.ui.components.SubtitleStyleControls
 import com.example.ui.i18n.LocalAppStrings
 
 @Composable
@@ -188,6 +189,19 @@ fun SettingsScreen(
                     }
                     SwitchRow(s.fitRateTitle, s.fitRateDesc, settings.fitSpeechRateToCue, { onUpdateSettings { st -> st.copy(fitSpeechRateToCue = it) } }, "setting_fit_rate")
                     SwitchRow(s.showOverlayTitle, s.showOverlayDesc, settings.showSubtitlesOverlay, { onUpdateSettings { st -> st.copy(showSubtitlesOverlay = it) } }, "setting_show_overlay")
+                }
+            }
+
+            // Subtitle Appearance (Size, Text Color, Background Color, Opacity)
+            item {
+                SettingsGroupCard(title = s.subtitleStyleGroup, icon = {
+                    Icon(Icons.Rounded.Subtitles, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                }) {
+                    SubtitleStyleControls(
+                        settings = settings,
+                        onUpdateSettings = onUpdateSettings,
+                        showPreview = true,
+                    )
                 }
             }
 
