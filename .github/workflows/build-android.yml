@@ -64,20 +64,91 @@ jobs:
         env:
           DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
+          DECODED=0
+
           if [ -f debug.keystore ]; then
             echo "Using existing debug.keystore"
-          elif [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
-            echo "Decoding DEBUG_KEYSTORE_BASE64 secret -> debug.keystore"
-            printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > debug.keystore
-          elif [ -s debug.keystore.base64 ]; then
-            echo "Decoding committed debug.keystore.base64 -> debug.keystore"
-            tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore
-          else
-            echo "::error::Missing consistent debug keystore! Commit debug.keystore.base64 or add DEBUG_KEYSTORE_BASE64 in GitHub repository Secrets so APK updates work in-place without uninstalling."
-            exit 1
+            DECODED=1
           fi
-          # Verify keystore integrity and print SHA-256 fingerprint so updates stay verified
+
+          if [ "$DECODED" -eq 0 ] && [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+            echo "Trying DEBUG_KEYSTORE_BASE64 secret…"
+            if python3 - <<'PY'
+          import base64, os, re, sys
+          raw = os.environ.get("DEBUG_KEYSTORE_BASE64", "")
+          cleaned = re.sub(r'[\s\u200b-\u200f\ufeff]+', '', raw).strip('"\'')
+          if re.search(r'[^A-Za-z0-9+/=_-]', cleaned):
+              sys.exit(1)
+          cleaned = cleaned.replace('-', '+').replace('_', '/')
+          if len(cleaned) % 4 == 1:
+              sys.exit(1)
+          if len(cleaned) % 4 != 0:
+              cleaned += '=' * (4 - (len(cleaned) % 4))
+          data = base64.b64decode(cleaned, validate=True)
+          if len(data) < 500:
+              sys.exit(1)
+          with open("debug.keystore", "wb") as f:
+              f.write(data)
+          PY
+            then
+              if keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey >/dev/null 2>&1; then
+                echo "Loaded valid keystore from DEBUG_KEYSTORE_BASE64 secret."
+                DECODED=1
+              else
+                echo "::warning::DEBUG_KEYSTORE_BASE64 decoded but is not a valid Android debug keystore — ignoring it."
+                rm -f debug.keystore
+              fi
+            else
+              echo "::warning::DEBUG_KEYSTORE_BASE64 secret is invalid or truncated — ignoring it and using repository keystore instead."
+            fi
+          fi
+
+          if [ "$DECODED" -eq 0 ] && [ -s debug.keystore.base64 ]; then
+            echo "Decoding committed debug.keystore.base64 -> debug.keystore"
+            if tr -d '\r\n\t ' < debug.keystore.base64 | base64 -d > debug.keystore 2>/dev/null && \
+               keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey >/dev/null 2>&1; then
+              DECODED=1
+            else
+              echo "::warning::Existing debug.keystore.base64 could not be decoded cleanly — regenerating."
+              rm -f debug.keystore
+            fi
+          fi
+
+          if [ "$DECODED" -eq 0 ]; then
+            echo "No valid keystore found — generating a permanent debug.keystore automatically…"
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+            base64 -w 0 debug.keystore > debug.keystore.base64
+
+            if [ "${{ github.event_name }}" != "pull_request" ] && [ "${{ startsWith(github.ref, 'refs/heads/') }}" = "true" ]; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git add debug.keystore.base64
+              git commit -m "chore: save consistent debug.keystore.base64 [skip ci]" || true
+              git push origin "HEAD:${{ github.ref_name }}" || \
+                echo "::warning::Could not push debug.keystore.base64 (check branch protection or Actions write permission). Download the debug-keystore-base64 artifact and commit it once."
+            else
+              echo "::notice::Generated debug.keystore.base64 for this run (not pushed on PR/tag)."
+            fi
+          fi
+
+          echo "Active signing keystore fingerprint:"
           keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E "Alias name:|SHA256:"
+
+      - name: Upload debug.keystore.base64 backup
+        if: ${{ hashFiles('debug.keystore.base64') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-keystore-base64
+          path: debug.keystore.base64
+          retention-days: 90
 
       - name: Ensure gradlew is executable
         run: chmod +x gradlew
