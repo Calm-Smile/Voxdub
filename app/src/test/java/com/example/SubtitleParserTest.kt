@@ -115,4 +115,23 @@ class SubtitleParserTest {
             assertTrue(route.label.isNotBlank())
         }
     }
+
+    @Test
+    fun detectsJapaneseSubtitlesAndLanguageCode() {
+        assertEquals("ja", ArabicTextUtils.detectLanguageCode("おはようございます。"))
+        assertEquals("ja", ArabicTextUtils.detectLanguageCode("日本語の字幕テスト"))
+        assertEquals("ar", ArabicTextUtils.detectLanguageCode("مَرْحَبًا بِكُمْ"))
+        assertEquals("en", ArabicTextUtils.detectLanguageCode("Hello world"))
+
+        val srt = """
+            1
+            00:00:01,000 --> 00:00:04,000
+            ケンジ: こんにちは、元気ですか？
+        """.trimIndent()
+        val track = SubtitleParser.parse(srt, "anime_ja.srt")
+        assertEquals("ja", track.primaryLanguage)
+        assertEquals(1, track.cues.size)
+        assertEquals("ケンジ", track.cues[0].speakerLabel)
+        assertFalse(track.cues[0].isRtl)
+    }
 }

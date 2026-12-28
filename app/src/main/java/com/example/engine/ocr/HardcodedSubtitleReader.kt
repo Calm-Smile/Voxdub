@@ -9,6 +9,7 @@ import com.example.engine.subtitle.ArabicTextUtils
 import com.google.android.gms.tasks.Task
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.Locale
@@ -18,20 +19,24 @@ import kotlin.coroutines.resumeWithException
 data class OcrResult(
     val text: String,
     val isNewLine: Boolean,
+    val detectedScript: String = "en",
     val framesScanned: Int = 0,
     val usedHighContrastFallback: Boolean = false,
     val confidenceNote: String? = null,
 )
 
 /**
- * Offline hardcoded subtitle reader powered by ML Kit Text Recognition.
- * Captures the exact normalized crop band, upscales small subtitle strips for sharp recognition,
- * retries with a high-contrast grayscale pass if burned-in captions sit on busy video frames,
- * and deduplicates consecutive identical captions so TTS speaks each new line exactly once.
+ * Offline hardcoded subtitle reader bundling BOTH English/Latin AND Japanese (日本語)
+ * ML Kit Text Recognition v2 models. Automatically switches or combines recognizers based
+ * on the selected OCR script and source language, upscales small subtitle bands, retries with
+ * a high-contrast grayscale pass, and deduplicates consecutive identical captions.
  */
 class HardcodedSubtitleReader {
-    private val recognizer by lazy {
+    private val latinRecognizer by lazy {
         TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    }
+    private val japaneseRecognizer by lazy {
+        TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
     }
 
     private var lastRecognizedNormalized: String = ""
@@ -42,6 +47,8 @@ class HardcodedSubtitleReader {
         frameBitmap: Bitmap,
         cropTopFraction: Float,
         cropBottomFraction: Float,
+        scriptMode: String = "auto", // "auto", "en", "ja"
+        sourceLangHint: String = "en",
         forceEmit: Boolean = false,
         nowMs: Long = System.currentTimeMillis(),
     ): OcrResult? {
@@ -69,16 +76,24 @@ class HardcodedSubtitleReader {
             cropped
         }
 
+        val preferJapanese = when (scriptMode) {
+            "ja" -> true
+            "en" -> false
+            else -> sourceLangHint.equals("ja", ignoreCase = true)
+        }
+
         var enhanced: Bitmap? = null
         return try {
-            // Pass 1: Standard scaled crop
-            var cleaned = runMlKit(scaled)
+            // Pass 1: Preferred script on scaled crop
+            var (cleaned, usedScript) = recognizeWithMode(scaled, scriptMode, preferJapanese)
             var usedContrast = false
 
-            // Pass 2: High-contrast grayscale pass when white/yellow captions sit over complex scenery
+            // Pass 2: High-contrast grayscale pass when captions sit on noisy anime/movie frames
             if (cleaned.length < 2) {
                 enhanced = createHighContrastBitmap(scaled)
-                cleaned = runMlKit(enhanced)
+                val retry = recognizeWithMode(enhanced, scriptMode, preferJapanese)
+                cleaned = retry.first
+                usedScript = retry.second
                 usedContrast = cleaned.length >= 2
             }
 
@@ -86,13 +101,14 @@ class HardcodedSubtitleReader {
                 return OcrResult(
                     text = "",
                     isNewLine = false,
+                    detectedScript = usedScript,
                     framesScanned = framesScanned,
-                    confidenceNote = "No caption text in crop band (frame #$framesScanned).",
+                    confidenceNote = "No EN/JA caption detected (frame #$framesScanned).",
                 )
             }
 
             val normalized = normalizeForCompare(cleaned)
-            val similarity = jaccardSimilarity(normalized, lastRecognizedNormalized)
+            val similarity = jaccardOrCharSimilarity(normalized, lastRecognizedNormalized)
             val isNew = forceEmit || similarity < 0.72f || (nowMs - lastEmitTimeMs > 6_500L && normalized != lastRecognizedNormalized)
 
             if (isNew) {
@@ -103,6 +119,7 @@ class HardcodedSubtitleReader {
             OcrResult(
                 text = cleaned,
                 isNewLine = isNew,
+                detectedScript = usedScript,
                 framesScanned = framesScanned,
                 usedHighContrastFallback = usedContrast,
             )
@@ -120,16 +137,65 @@ class HardcodedSubtitleReader {
         }
     }
 
-    private suspend fun runMlKit(bitmap: Bitmap): String {
+    private suspend fun recognizeWithMode(
+        bitmap: Bitmap,
+        scriptMode: String,
+        preferJapanese: Boolean,
+    ): Pair<String, String> {
         val image = InputImage.fromBitmap(bitmap, 0)
-        val visionText = recognizer.process(image).awaitTask()
-        val raw = visionText.textBlocks
-            .sortedBy { it.boundingBox?.top ?: 0 }
-            .joinToString(" ") { block -> block.text.replace('\n', ' ').trim() }
-        return cleanOcrNoise(raw)
+        if (scriptMode == "ja") {
+            return runRecognizer(japaneseRecognizer, image, isJapanese = true) to "ja"
+        }
+        if (scriptMode == "en") {
+            return runRecognizer(latinRecognizer, image, isJapanese = false) to "en"
+        }
+        // Auto mode: run preferred first, and fall back to the other if empty or garbled
+        val primary = if (preferJapanese) {
+            runRecognizer(japaneseRecognizer, image, isJapanese = true) to "ja"
+        } else {
+            runRecognizer(latinRecognizer, image, isJapanese = false) to "en"
+        }
+        if (primary.first.length >= 2) {
+            // If Japanese model actually returned clear Japanese chars, keep it
+            if (primary.second == "ja" && containsJapaneseChars(primary.first)) return primary
+            if (primary.second == "en" && !looksGarbledLatin(primary.first)) return primary
+        }
+        val secondary = if (preferJapanese) {
+            runRecognizer(latinRecognizer, image, isJapanese = false) to "en"
+        } else {
+            runRecognizer(japaneseRecognizer, image, isJapanese = true) to "ja"
+        }
+        return if (secondary.second == "ja" && containsJapaneseChars(secondary.first)) {
+            secondary
+        } else if (primary.first.length >= secondary.first.length) {
+            primary
+        } else {
+            secondary
+        }
     }
 
-    /** Boosts contrast & desaturates so white/yellow hardcoded captions pop cleanly off backgrounds. */
+    private suspend fun runRecognizer(
+        client: com.google.mlkit.vision.text.TextRecognizer,
+        image: InputImage,
+        isJapanese: Boolean,
+    ): String {
+        val visionText = client.process(image).awaitTask()
+        val raw = visionText.textBlocks
+            .sortedBy { it.boundingBox?.top ?: 0 }
+            .joinToString(if (isJapanese) "" else " ") { block ->
+                block.text.replace('\n', if (isJapanese) ' ' else ' ').trim()
+            }
+        return cleanOcrNoise(raw, isJapanese)
+    }
+
+    private fun containsJapaneseChars(text: String): Boolean =
+        Regex("[\\u3040-\\u30FF\\u4E00-\\u9FFF]").containsMatchIn(text)
+
+    private fun looksGarbledLatin(text: String): Boolean {
+        val letters = text.count { it in 'A'..'Z' || it in 'a'..'z' }
+        return text.isNotEmpty() && letters.toFloat() / text.length.toFloat() < 0.45f
+    }
+
     private fun createHighContrastBitmap(src: Bitmap): Bitmap {
         val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
@@ -158,15 +224,21 @@ class HardcodedSubtitleReader {
     }
 
     fun close() {
-        runCatching { recognizer.close() }
+        runCatching { latinRecognizer.close() }
+        runCatching { japaneseRecognizer.close() }
     }
 
-    private fun cleanOcrNoise(input: String): String {
-        val noArtifacts = input
+    private fun cleanOcrNoise(input: String, isJapanese: Boolean): String {
+        var cleaned = input
+            .replace("　", if (isJapanese) "" else " ")
             .replace(Regex("[|\\[\\]{}~^_`<>]+"), " ")
-            .replace(Regex("\\s+"), " ")
             .trim()
-        return ArabicTextUtils.cleanSubtitleText(noArtifacts, preserveHarakat = true)
+        cleaned = if (isJapanese && containsJapaneseChars(cleaned)) {
+            cleaned.replace(Regex("\\s+"), " ").trim()
+        } else {
+            ArabicTextUtils.cleanSubtitleText(cleaned, preserveHarakat = true)
+        }
+        return cleaned
     }
 
     private fun normalizeForCompare(text: String): String {
@@ -177,9 +249,17 @@ class HardcodedSubtitleReader {
             .trim()
     }
 
-    private fun jaccardSimilarity(a: String, b: String): Float {
+    private fun jaccardOrCharSimilarity(a: String, b: String): Float {
         if (a.isBlank() || b.isBlank()) return 0f
         if (a == b) return 1f
+        if (containsJapaneseChars(a) || containsJapaneseChars(b)) {
+            // Character-level Jaccard works much better for unspaced Japanese sentences
+            val sa = a.replace(" ", "").toSet()
+            val sb = b.replace(" ", "").toSet()
+            val inter = sa.intersect(sb).size.toFloat()
+            val union = sa.union(sb).size.toFloat()
+            return if (union > 0f) inter / union else 0f
+        }
         val setA = a.split(" ").filter { it.isNotBlank() }.toSet()
         val setB = b.split(" ").filter { it.isNotBlank() }.toSet()
         if (setA.isEmpty() || setB.isEmpty()) return 0f

@@ -84,6 +84,7 @@ fun parseSpeakerColor(hex: String, fallback: Color): Color {
 
 @Composable
 fun OfflineBadge(modifier: Modifier = Modifier) {
+    val s = com.example.ui.i18n.LocalAppStrings.current
     Surface(
         modifier = modifier,
         shape = RoundedCornerShape(50),
@@ -96,12 +97,12 @@ fun OfflineBadge(modifier: Modifier = Modifier) {
         ) {
             Icon(
                 imageVector = Icons.Rounded.WifiOff,
-                contentDescription = "Offline engine active",
+                contentDescription = s.offlineBadge,
                 tint = MaterialTheme.colorScheme.secondary,
                 modifier = Modifier.size(13.dp),
             )
             Text(
-                text = "100% Offline",
+                text = s.offlineBadge,
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSecondaryContainer,
             )
@@ -258,6 +259,7 @@ fun SubtitleCueCard(
                 )
             }
             if (cue.hasHarakat) {
+                val s = com.example.ui.i18n.LocalAppStrings.current
                 Spacer(modifier = Modifier.height(4.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Surface(
@@ -265,7 +267,7 @@ fun SubtitleCueCard(
                         color = MaterialTheme.colorScheme.secondaryContainer,
                     ) {
                         Text(
-                            text = if (preserveHarakat) "تشكيل • Harakat ON" else "Harakat Hidden",
+                            text = if (preserveHarakat) s.harakatOnBadge else s.harakatHiddenBadge,
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSecondaryContainer,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
@@ -273,7 +275,7 @@ fun SubtitleCueCard(
                     }
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "${((cue.endMs - cue.startMs) / 1000f).let { String.format(Locale.US, "%.1fs", it) }} window",
+                        text = "${((cue.endMs - cue.startMs) / 1000f).let { String.format(Locale.US, "%.1fs", it) }} ${s.windowSuffix}",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

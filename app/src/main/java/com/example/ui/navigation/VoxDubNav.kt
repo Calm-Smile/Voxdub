@@ -74,10 +74,20 @@ fun VoxDubApp(
     viewModel: VoxDubViewModel,
 ) {
     val context = LocalContext.current
+    val strings = com.example.ui.i18n.LocalAppStrings.current
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: VoxDubRoute.Library.route
     var pendingSubtitleProjectId by remember { mutableStateOf<Long?>(null) }
+
+    val labelFor: (VoxDubRoute) -> String = { dest ->
+        when (dest) {
+            VoxDubRoute.Library -> strings.navLibrary
+            VoxDubRoute.Player -> strings.navPlayer
+            VoxDubRoute.Voices -> strings.navVoices
+            VoxDubRoute.Settings -> strings.navSettings
+        }
+    }
 
     // Zero-permission SAF OpenDocument pickers for videos and subtitles
     val videoPicker = rememberLauncherForActivityResult(
@@ -122,7 +132,6 @@ fun VoxDubApp(
         }
     }
 
-    // Return to Library cleanly on secondary tabs
     if (currentRoute != VoxDubRoute.Library.route) {
         BackHandler { navigateTab(VoxDubRoute.Library) }
     }
@@ -141,6 +150,7 @@ fun VoxDubApp(
                     ) {
                         VoxDubRoute.items.forEach { dest ->
                             val selected = currentRoute == dest.route
+                            val tabLabel = labelFor(dest)
                             NavigationBarItem(
                                 selected = selected,
                                 onClick = { navigateTab(dest) },
@@ -148,10 +158,10 @@ fun VoxDubApp(
                                 icon = {
                                     Icon(
                                         imageVector = if (selected) dest.activeIcon else dest.inactiveIcon,
-                                        contentDescription = dest.label,
+                                        contentDescription = tabLabel,
                                     )
                                 },
-                                label = { Text(dest.label, style = MaterialTheme.typography.labelMedium) },
+                                label = { Text(tabLabel, style = MaterialTheme.typography.labelMedium) },
                                 colors = NavigationBarItemDefaults.colors(
                                     selectedIconColor = MaterialTheme.colorScheme.primary,
                                     selectedTextColor = MaterialTheme.colorScheme.primary,
@@ -172,6 +182,7 @@ fun VoxDubApp(
                     NavigationRail(containerColor = MaterialTheme.colorScheme.surface) {
                         VoxDubRoute.items.forEach { dest ->
                             val selected = currentRoute == dest.route
+                            val tabLabel = labelFor(dest)
                             NavigationRailItem(
                                 selected = selected,
                                 onClick = { navigateTab(dest) },
@@ -179,10 +190,10 @@ fun VoxDubApp(
                                 icon = {
                                     Icon(
                                         imageVector = if (selected) dest.activeIcon else dest.inactiveIcon,
-                                        contentDescription = dest.label,
+                                        contentDescription = tabLabel,
                                     )
                                 },
-                                label = { Text(dest.label) },
+                                label = { Text(tabLabel) },
                             )
                         }
                     }
@@ -213,6 +224,11 @@ fun VoxDubApp(
                                 },
                                 onSearchChange = viewModel::setSearchQuery,
                                 onDismissBanner = viewModel::clearBanner,
+                                onToggleUiLanguage = {
+                                    viewModel.updateSettings { s ->
+                                        s.copy(appLanguage = if (s.appLanguage == "ar") "en" else "ar")
+                                    }
+                                },
                             )
                         }
                         composable(VoxDubRoute.Player.route) {
@@ -239,6 +255,14 @@ fun VoxDubApp(
                                 onCropBandChange = { top, bottom ->
                                     viewModel.updateSettings { s ->
                                         s.copy(ocrCropTopFraction = top, ocrCropBottomFraction = bottom)
+                                    }
+                                },
+                                onOcrScriptChange = { script ->
+                                    viewModel.updateSettings { s -> s.copy(ocrScript = script) }
+                                },
+                                onSelectPair = { src, tgt ->
+                                    viewModel.updateSettings { s ->
+                                        s.copy(translateSourceLang = src, translateTargetLang = tgt)
                                     }
                                 },
                                 onStripAndConvertAudio = viewModel::stripAndConvertVideoAudio,

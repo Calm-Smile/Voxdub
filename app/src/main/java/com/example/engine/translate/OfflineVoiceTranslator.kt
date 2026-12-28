@@ -56,6 +56,7 @@ data class TranslatorState(
 val SUPPORTED_TRANSLATION_LANGUAGES = listOf(
     TranslationLanguage("ar", "Arabic", "العربية"),
     TranslationLanguage("en", "English", "English"),
+    TranslationLanguage("ja", "Japanese", "日本語"),
     TranslationLanguage("es", "Spanish", "Español"),
     TranslationLanguage("fr", "French", "Français"),
     TranslationLanguage("de", "German", "Deutsch"),
@@ -63,7 +64,6 @@ val SUPPORTED_TRANSLATION_LANGUAGES = listOf(
     TranslationLanguage("ur", "Urdu", "اردو"),
     TranslationLanguage("hi", "Hindi", "हिन्दी"),
     TranslationLanguage("ru", "Russian", "Русский"),
-    TranslationLanguage("ja", "Japanese", "日本語"),
     TranslationLanguage("ko", "Korean", "한국어"),
     TranslationLanguage("zh", "Chinese", "中文"),
 )

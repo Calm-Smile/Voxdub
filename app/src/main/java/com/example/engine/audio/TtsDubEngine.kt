@@ -121,6 +121,7 @@ class TtsDubEngine(context: Context) {
             )
         }.sortedWith(
             compareByDescending<TtsVoiceInfo> { it.isArabic }
+                .thenByDescending { it.languageCode == "ja" || it.languageCode == "en" }
                 .thenByDescending { it.isOffline }
                 .thenByDescending { it.quality }
                 .thenBy { it.localeTag }
@@ -330,7 +331,11 @@ class TtsDubEngine(context: Context) {
 
     private fun estimateFitRate(text: String, durationMs: Long, baseRate: Float): Float {
         val unharakated = ArabicTextUtils.stripHarakat(text)
-        val charsPerSec = if (ArabicTextUtils.containsArabic(unharakated)) 11.0f else 14.5f
+        val charsPerSec = when {
+            ArabicTextUtils.containsArabic(unharakated) -> 11.0f
+            ArabicTextUtils.detectLanguageCode(unharakated) == "ja" -> 7.2f
+            else -> 14.5f
+        }
         val estimatedMs = ((unharakated.length / charsPerSec) * 1000f).coerceAtLeast(450f)
         val ratio = estimatedMs / durationMs.toFloat()
         val adjusted = if (ratio > 1.15f) {

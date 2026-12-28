@@ -144,7 +144,11 @@ class AudioPitchProfiler(private val context: Context) {
                     val pitchMult = (medianPitch / voiceBaselineHz).coerceIn(0.68f, 1.42f)
 
                     // Derive speaking rate from BOTH cue cadence and relative energy
-                    val baseCadence = if (targetLang == "ar") 11.0f else 14.0f
+                    val baseCadence = when (targetLang) {
+                        "ja" -> 7.2f
+                        "ar" -> 11.0f
+                        else -> 14.0f
+                    }
                     val cadenceRatio = (avgCps / baseCadence).coerceIn(0.82f, 1.28f)
                     val energyNudge = when {
                         relEnergy > 1.28f -> 0.06f
@@ -271,7 +275,7 @@ class AudioPitchProfiler(private val context: Context) {
         val hop = frameSize / 2
         if (samples.size < frameSize) return null
 
-        val minLag = (sampleRate / 380f).toInt().coerceAtLeast(10)
+        val minLag = (sampleRate / 420f).toInt().coerceAtLeast(10)
         val maxLag = (sampleRate / 75f).toInt().coerceAtMost(frameSize / 2 - 1)
         if (maxLag <= minLag + 2) return null
 
@@ -336,7 +340,7 @@ class AudioPitchProfiler(private val context: Context) {
                             if (abs(denom) > 0.0001f) (foundTau + (s0 - s2) / denom) else foundTau.toFloat()
                         } else foundTau.toFloat()
                         val hz = sampleRate / betterTau
-                        if (hz in 75f..380f) framePitches.add(hz)
+                        if (hz in 75f..420f) framePitches.add(hz)
                     }
                 }
             }

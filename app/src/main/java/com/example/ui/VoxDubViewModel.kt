@@ -322,6 +322,8 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
                 frameBitmap = bitmap,
                 cropTopFraction = state.settings.ocrCropTopFraction,
                 cropBottomFraction = state.settings.ocrCropBottomFraction,
+                scriptMode = state.settings.ocrScript,
+                sourceLangHint = state.settings.translateSourceLang,
                 forceEmit = forceEmit,
             )
             if (result == null) return@launch
@@ -329,17 +331,19 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
             if (result.confidenceNote != null) {
                 ocrStatusNote.value = result.confidenceNote
             } else if (result.text.isNotBlank()) {
-                val passLabel = if (result.usedHighContrastFallback) "high-contrast pass" else "direct pass"
-                ocrStatusNote.value = "Frame #${result.framesScanned} • detected via $passLabel"
+                val passLabel = if (result.usedHighContrastFallback) "high-contrast" else "direct"
+                val scriptTag = if (result.detectedScript == "ja") "JA" else "EN"
+                ocrStatusNote.value = "Frame #${result.framesScanned} • $scriptTag • $passLabel pass"
             }
 
             if (result.text.isNotBlank() && result.isNewLine) {
                 lastOcrText.value = result.text
-                val sameLang = state.settings.translateSourceLang.equals(state.settings.translateTargetLang, ignoreCase = true)
+                val detectedSrc = if (result.detectedScript == "ja") "ja" else state.settings.translateSourceLang
+                val sameLang = detectedSrc.equals(state.settings.translateTargetLang, ignoreCase = true)
                 if (state.settings.autoTranslateSubtitles && !sameLang) {
                     val translated = container.voiceTranslator.translateOffline(
                         text = result.text,
-                        sourceCode = state.settings.translateSourceLang,
+                        sourceCode = detectedSrc,
                         targetCode = state.settings.translateTargetLang,
                     )
                     val toSpeak = translated ?: result.text

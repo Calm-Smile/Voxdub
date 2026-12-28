@@ -12,6 +12,7 @@ import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -31,6 +32,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -54,6 +56,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -86,7 +89,6 @@ import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
@@ -109,6 +111,7 @@ import com.example.ui.components.VoiceWaveformVisualizer
 import com.example.ui.components.formatShortTime
 import com.example.ui.components.formatTimecode
 import com.example.ui.components.parseSpeakerColor
+import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.theme.ArabicSubtitleStyle
 import kotlinx.coroutines.delay
 import java.util.Locale
@@ -129,6 +132,8 @@ fun PlayerScreen(
     onToggleOcr: (Boolean) -> Unit,
     onOcrBitmap: (Bitmap, Boolean) -> Unit,
     onCropBandChange: (Float, Float) -> Unit,
+    onOcrScriptChange: (String) -> Unit = {},
+    onSelectPair: (String, String) -> Unit = { _, _ -> },
     onStripAndConvertAudio: () -> Unit,
     onStartVoiceTranslate: () -> Unit,
     onStopVoiceTranslate: () -> Unit,
@@ -136,6 +141,7 @@ fun PlayerScreen(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val s = LocalAppStrings.current
     val project = state.activeProject
     val hasRealVideo = project != null && project.uriString.isNotBlank()
 
@@ -378,9 +384,10 @@ fun PlayerScreen(
                                     }
                                 } else {
                                     Text(
-                                        text = "Tap Play to hear multi-speaker Arabic harakat dubbing",
+                                        text = s.tapPlayDemoHint,
                                         style = MaterialTheme.typography.bodySmall,
                                         color = Color(0xFFCBD5E1),
+                                        textAlign = TextAlign.Center,
                                     )
                                 }
                             }
@@ -407,7 +414,7 @@ fun PlayerScreen(
                                         modifier = Modifier.size(14.dp),
                                     )
                                     Text(
-                                        text = "${state.ttsState.lastSpeakerLabel} speaking",
+                                        text = "${state.ttsState.lastSpeakerLabel} ${s.speakingSuffix}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = Color(0xFFF8FAFC),
                                     )
@@ -451,7 +458,7 @@ fun PlayerScreen(
                         ) {
                             Box(contentAlignment = Alignment.TopEnd, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)) {
                                 Text(
-                                    text = if (state.ocrActive) "SCANNING (${state.ocrFramesScanned})" else "EXACT OCR CROP",
+                                    text = if (state.ocrActive) "${s.ocrScanningPrefix} (${state.ocrFramesScanned})" else s.ocrCropBadge,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.secondary,
                                 )
@@ -505,7 +512,7 @@ fun PlayerScreen(
                             Text(formatTimecode(positionMs), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 IconButton(onClick = { seekTo(positionMs - 5_000L) }, modifier = Modifier.testTag("rewind_5s_button")) {
-                                    Icon(Icons.Rounded.Replay5, contentDescription = "Back 5 seconds")
+                                    Icon(Icons.Rounded.Replay5, contentDescription = s.back5s)
                                 }
                                 FilledIconButton(
                                     onClick = togglePlay,
@@ -518,12 +525,12 @@ fun PlayerScreen(
                                 ) {
                                     Icon(
                                         imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                        contentDescription = if (isPlaying) "Pause" else "Play",
+                                        contentDescription = if (isPlaying) s.pause else s.play,
                                         modifier = Modifier.size(28.dp),
                                     )
                                 }
                                 IconButton(onClick = { seekTo(positionMs + 5_000L) }, modifier = Modifier.testTag("forward_5s_button")) {
-                                    Icon(Icons.Rounded.Forward5, contentDescription = "Forward 5 seconds")
+                                    Icon(Icons.Rounded.Forward5, contentDescription = s.forward5s)
                                 }
                             }
                             Text(formatShortTime(durationMs), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -534,13 +541,18 @@ fun PlayerScreen(
                 // Engine Mode Switcher
                 SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                     PlaybackMode.entries.forEachIndexed { idx, mode ->
+                        val modeLabel = when (mode) {
+                            PlaybackMode.SUBTITLE_DUB -> s.modeSubtitleDub
+                            PlaybackMode.SCREEN_OCR -> s.modeScreenOcr
+                            PlaybackMode.VOICE_TRANSLATE -> s.modeVoiceTranslate
+                        }
                         SegmentedButton(
                             selected = state.playbackMode == mode,
                             onClick = { onModeChange(mode) },
                             shape = SegmentedButtonDefaults.itemShape(idx, PlaybackMode.entries.size),
                             modifier = Modifier.testTag("mode_tab_${mode.name.lowercase()}"),
                         ) {
-                            Text(mode.label, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(modeLabel, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
@@ -555,7 +567,7 @@ fun PlayerScreen(
                             ) {
                                 Icon(Icons.Rounded.Subtitles, contentDescription = null, modifier = Modifier.size(17.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text(if (state.activeCues.isEmpty()) "Attach SRT/VTT/ASS" else "Change Subs", maxLines = 1)
+                                Text(if (state.activeCues.isEmpty()) s.attachSrtVttAss else s.changeSubs, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                             FilledTonalButton(
                                 onClick = onAnalyzePitch,
@@ -569,16 +581,16 @@ fun PlayerScreen(
                                     Icon(Icons.Rounded.AutoGraph, contentDescription = null, modifier = Modifier.size(17.dp))
                                 }
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text(if (state.isAnalyzingPitch) "Profiling…" else "Match Pitch (YIN)", maxLines = 1)
+                                Text(if (state.isAnalyzingPitch) s.profiling else s.matchPitchYin, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
 
                         if (state.activeCues.isEmpty()) {
                             Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
                                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text("No subtitle track attached", style = MaterialTheme.typography.titleMedium)
+                                    Text(s.noSubtitleAttached, style = MaterialTheme.typography.titleMedium)
                                     Text(
-                                        text = "Attach .srt, .vtt, or .ass for exact same-language or translated dubbing — or use Screen OCR or Voice Translate → Strip Video Audio.",
+                                        text = s.noSubtitleAttachedDesc,
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -615,9 +627,13 @@ fun PlayerScreen(
                                 Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
                                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                modifier = Modifier.weight(1f),
+                                            ) {
                                                 Icon(Icons.Rounded.CenterFocusStrong, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
-                                                Text("Hardcoded Subtitle Reader", style = MaterialTheme.typography.titleMedium)
+                                                Text(s.ocrTitle, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                             }
                                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                                 OutlinedButton(
@@ -626,7 +642,7 @@ fun PlayerScreen(
                                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                                     modifier = Modifier.testTag("ocr_scan_now_button"),
                                                 ) {
-                                                    Text("Scan Now")
+                                                    Text(s.scanNow)
                                                 }
                                                 Button(
                                                     onClick = { onToggleOcr(!state.ocrActive) },
@@ -634,12 +650,31 @@ fun PlayerScreen(
                                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                                                     modifier = Modifier.testTag("toggle_ocr_scan_button"),
                                                 ) {
-                                                    Text(if (state.ocrActive) "Stop" else "Auto Scan")
+                                                    Text(if (state.ocrActive) s.stop else s.autoScan)
                                                 }
                                             }
                                         }
 
-                                        Text("Top edge (${(state.settings.ocrCropTopFraction * 100).toInt()}%)", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        // Offline OCR Script Selector (Auto / English / Japanese)
+                                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                                            val scriptOptions = listOf(
+                                                "auto" to if (s.isArabic) "تلقائي" else "Auto",
+                                                "en" to "English",
+                                                "ja" to "日本語",
+                                            )
+                                            scriptOptions.forEachIndexed { idx, (code, label) ->
+                                                SegmentedButton(
+                                                    selected = state.settings.ocrScript == code,
+                                                    onClick = { onOcrScriptChange(code) },
+                                                    shape = SegmentedButtonDefaults.itemShape(idx, scriptOptions.size),
+                                                    modifier = Modifier.testTag("ocr_script_$code"),
+                                                ) {
+                                                    Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                }
+                                            }
+                                        }
+
+                                        Text("${s.topEdge} (${(state.settings.ocrCropTopFraction * 100).toInt()}%)", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                         Slider(
                                             value = state.settings.ocrCropTopFraction,
                                             onValueChange = { top ->
@@ -648,7 +683,7 @@ fun PlayerScreen(
                                             },
                                             valueRange = 0.25f..0.88f,
                                         )
-                                        Text("Bottom edge (${(state.settings.ocrCropBottomFraction * 100).toInt()}%)", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Text("${s.bottomEdge} (${(state.settings.ocrCropBottomFraction * 100).toInt()}%)", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                         Slider(
                                             value = state.settings.ocrCropBottomFraction,
                                             onValueChange = { bottom ->
@@ -664,7 +699,7 @@ fun PlayerScreen(
                                         if (state.lastOcrText.isNotBlank()) {
                                             Surface(shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f), modifier = Modifier.fillMaxWidth()) {
                                                 Column(modifier = Modifier.padding(10.dp)) {
-                                                    Text("Detected Caption", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
+                                                    Text(s.detectedCaption, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
                                                     val srcRtl = ArabicTextUtils.isMostlyRtl(state.lastOcrText)
                                                     CompositionLocalProvider(LocalLayoutDirection provides if (srcRtl) LayoutDirection.Rtl else LayoutDirection.Ltr) {
                                                         Text(state.lastOcrText, style = if (srcRtl) ArabicSubtitleStyle else MaterialTheme.typography.bodyLarge, modifier = Modifier.fillMaxWidth())
@@ -681,7 +716,7 @@ fun PlayerScreen(
                                         }
                                         Surface(shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f), modifier = Modifier.fillMaxWidth()) {
                                             Text(
-                                                text = stringResource(R.string.ocr_limitation_note),
+                                                text = s.ocrHintNote,
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = MaterialTheme.colorScheme.onPrimaryContainer,
                                                 modifier = Modifier.padding(10.dp),
@@ -714,16 +749,45 @@ fun PlayerScreen(
                                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                             Icon(Icons.Rounded.GraphicEq, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                                             Column(modifier = Modifier.weight(1f)) {
-                                                Text("Strip & Convert Video Audio", style = MaterialTheme.typography.titleMedium)
+                                                Text(s.stripConvertTitle, style = MaterialTheme.typography.titleMedium)
                                                 Text(
-                                                    text = if (isSameLang) "$srcName Direct Voice Conversion (no translation)" else "$srcName → $tgtName • Offline Pitch Matched",
+                                                    text = if (isSameLang) "$srcName • ${s.directSameLangLabel}" else "$srcName → $tgtName • ${s.pitchMatched}",
                                                     style = MaterialTheme.typography.labelSmall,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 )
                                             }
                                         }
+                                        // Quick Language Pair Chips (EN -> AR, JA -> AR, AR -> AR)
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            FilterChip(
+                                                selected = state.settings.translateSourceLang == "en" && state.settings.translateTargetLang == "ar",
+                                                onClick = { onSelectPair("en", "ar") },
+                                                label = { Text("EN → AR", maxLines = 1) },
+                                                modifier = Modifier.testTag("quick_pair_en_ar"),
+                                            )
+                                            FilterChip(
+                                                selected = state.settings.translateSourceLang == "ja" && state.settings.translateTargetLang == "ar",
+                                                onClick = {
+                                                    onSelectPair("ja", "ar")
+                                                    onOcrScriptChange("ja")
+                                                },
+                                                label = { Text("JA → AR", maxLines = 1) },
+                                                modifier = Modifier.testTag("quick_pair_ja_ar"),
+                                            )
+                                            FilterChip(
+                                                selected = state.settings.translateSourceLang == "ar" && state.settings.translateTargetLang == "ar",
+                                                onClick = { onSelectPair("ar", "ar") },
+                                                label = { Text(s.directDubPair, maxLines = 1) },
+                                                modifier = Modifier.testTag("quick_pair_ar_ar"),
+                                            )
+                                        }
                                         Text(
-                                            text = "Extracts the video's audio offline, splits speech turns (VAD), clusters speaker pitch with YIN (Hz), transcribes segments directly on Android 13+ (no mic needed), and converts to $tgtName voice.",
+                                            text = s.stripConvertDesc,
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
@@ -735,11 +799,11 @@ fun PlayerScreen(
                                             if (state.translatorState.isStrippingAudio) {
                                                 CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
                                                 Spacer(modifier = Modifier.width(8.dp))
-                                                Text(state.translatorState.stripProgressText ?: "Analyzing video audio…", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                Text(state.translatorState.stripProgressText ?: s.profiling, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                             } else {
                                                 Icon(Icons.Rounded.AutoGraph, contentDescription = null, modifier = Modifier.size(18.dp))
                                                 Spacer(modifier = Modifier.width(8.dp))
-                                                Text(if (isSameLang) "Strip & Analyze Same-Language Audio" else "Strip & Translate Video Audio")
+                                                Text(if (isSameLang) s.stripDirectBtn else s.stripTranslateBtn, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                             }
                                         }
                                         if (state.translatorState.stripProgressText != null && !state.translatorState.isStrippingAudio) {
@@ -754,12 +818,16 @@ fun PlayerScreen(
                                 Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
                                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                modifier = Modifier.weight(1f),
+                                            ) {
                                                 Icon(Icons.Rounded.Translate, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
                                                 Column {
-                                                    Text("Live Mic Mode", style = MaterialTheme.typography.titleMedium)
+                                                    Text(s.liveMicTitle, style = MaterialTheme.typography.titleMedium)
                                                     Text(
-                                                        if (isSameLang) "$srcName → $tgtName (Direct)" else "$srcName → $tgtName",
+                                                        text = if (isSameLang) "$srcName • ${s.directSameLangLabel}" else "$srcName → $tgtName",
                                                         style = MaterialTheme.typography.labelSmall,
                                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     )
@@ -778,7 +846,7 @@ fun PlayerScreen(
                                             ) {
                                                 Icon(if (state.translatorState.isListening) Icons.Rounded.MicOff else Icons.Rounded.Mic, contentDescription = null, modifier = Modifier.size(18.dp))
                                                 Spacer(modifier = Modifier.width(6.dp))
-                                                Text(if (state.translatorState.isListening) "Stop" else "Listen")
+                                                Text(if (state.translatorState.isListening) s.stop else s.listen)
                                             }
                                         }
                                         VoiceWaveformVisualizer(
@@ -788,12 +856,12 @@ fun PlayerScreen(
                                             modifier = Modifier.fillMaxWidth().height(30.dp),
                                         )
                                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            SpeakerPill("Pitch ${String.format(Locale.US, "%.2fx", state.translatorState.estimatedPitchMultiplier)}", MaterialTheme.colorScheme.primary)
-                                            SpeakerPill("Cadence ${String.format(Locale.US, "%.2fx", state.translatorState.estimatedRateMultiplier)}", MaterialTheme.colorScheme.secondary)
+                                            SpeakerPill("${s.pitchLabel} ${String.format(Locale.US, "%.2fx", state.translatorState.estimatedPitchMultiplier)}", MaterialTheme.colorScheme.primary)
+                                            SpeakerPill("${s.cadenceLabel} ${String.format(Locale.US, "%.2fx", state.translatorState.estimatedRateMultiplier)}", MaterialTheme.colorScheme.secondary)
                                         }
                                         AnimatedVisibility(visible = state.translatorState.liveSourceText.isNotBlank()) {
                                             Column {
-                                                Text("Heard Speech", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                                Text(s.heardSpeech, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                                 val rtl = ArabicTextUtils.isMostlyRtl(state.translatorState.liveSourceText)
                                                 CompositionLocalProvider(LocalLayoutDirection provides if (rtl) LayoutDirection.Rtl else LayoutDirection.Ltr) {
                                                     Text(state.translatorState.liveSourceText, style = if (rtl) ArabicSubtitleStyle else MaterialTheme.typography.bodyLarge, modifier = Modifier.fillMaxWidth())
@@ -805,7 +873,7 @@ fun PlayerScreen(
                                                 Column(modifier = Modifier.padding(10.dp)) {
                                                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                                         Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
-                                                        Text("Spoken Output", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                                        Text(s.spokenOutput, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                                                     }
                                                     val isRtl = ArabicTextUtils.isMostlyRtl(state.translatorState.liveTranslatedText)
                                                     CompositionLocalProvider(LocalLayoutDirection provides if (isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr) {
@@ -833,6 +901,7 @@ private fun NoVideoSelectedState(
     onImportVideo: () -> Unit,
     onLoadArabicDemo: () -> Unit,
 ) {
+    val s = LocalAppStrings.current
     val previewPainter = if (LocalInspectionMode.current) painterResource(R.drawable.img_player_standby) else null
     Column(
         modifier = Modifier.fillMaxSize().padding(24.dp),
@@ -841,17 +910,17 @@ private fun NoVideoSelectedState(
     ) {
         AsyncImage(
             model = R.drawable.img_player_standby,
-            contentDescription = "Select a video to start dubbing",
+            contentDescription = s.noVideoOpen,
             placeholder = previewPainter,
             error = previewPainter,
             contentScale = ContentScale.Crop,
             modifier = Modifier.widthIn(max = 320.dp).fillMaxWidth().aspectRatio(4f / 3f).clip(MaterialTheme.shapes.large),
         )
         Spacer(modifier = Modifier.height(18.dp))
-        Text("No Video Open", style = MaterialTheme.typography.headlineMedium)
+        Text(s.noVideoOpen, style = MaterialTheme.typography.headlineMedium, textAlign = TextAlign.Center)
         Spacer(modifier = Modifier.height(6.dp))
         Text(
-            text = "Open a local video from your device or launch the Arabic harakat demo script to hear multi-speaker TTS dubbing.",
+            text = s.noVideoOpenDesc,
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
@@ -861,10 +930,10 @@ private fun NoVideoSelectedState(
             Button(onClick = onImportVideo, modifier = Modifier.testTag("player_empty_open_video")) {
                 Icon(Icons.Rounded.VideoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(6.dp))
-                Text("Open Video")
+                Text(s.openVideo)
             }
             OutlinedButton(onClick = onLoadArabicDemo, modifier = Modifier.testTag("player_empty_demo")) {
-                Text("Arabic Demo")
+                Text(s.arabicDemo)
             }
         }
     }

@@ -1,0 +1,27 @@
+<resources>
+    <string name="app_name">فوكس داب</string>
+    <string name="nav_library">المكتبة</string>
+    <string name="nav_player">المشغل</string>
+    <string name="nav_voices">الأصوات</string>
+    <string name="nav_settings">الإعدادات</string>
+    <string name="hero_title">استوديو فوكس داب</string>
+    <string name="hero_subtitle">دبلجة فورية دون إنترنت من الإنجليزية واليابانية إلى العربية بالتشكيل الكامل ومطابقة النبرة.</string>
+    <string name="action_import_video">فتح فيديو</string>
+    <string name="action_import_subtitle">إرفاق ترجمة</string>
+    <string name="action_play">تشغيل</string>
+    <string name="action_pause">إيقاف</string>
+    <string name="action_analyze_speakers">مطابقة النبرة</string>
+    <string name="action_preview_voice">تجربة الصوت</string>
+    <string name="mode_subtitle_dub">دبلجة الترجمة</string>
+    <string name="mode_screen_ocr">قراءة الشاشة</string>
+    <string name="mode_voice_translate">ترجمة الصوت</string>
+    <string name="arabic_harakat_title">الحفاظ على التشكيل العربي</string>
+    <string name="arabic_harakat_desc">يبقي الفتحة والكسرة والضمة والشدة والسكون والتنوين لتحسين نطق محرك الصوت العربي.</string>
+    <string name="offline_badge">يعمل دون إنترنت 100%</string>
+    <string name="empty_library_title">مكتبة الدبلجة فارغة</string>
+    <string name="empty_library_desc">اختر فيديو من جهازك ثم أرفق ملف ترجمة SRT أو VTT أو ASS — أو جرّب العرض العربي بالتشكيل الكامل.</string>
+    <string name="sample_arabic_script">مَرْحَبًا بِكُمْ فِي فُوكْس دَابْ، مُشَغِّلُ الْفِيدْيُو الذَّكِيُّ بِالتَّشْكِيلِ الْكَامِلِ.</string>
+    <string name="mic_permission_rationale">يُستخدم الميكروفون فقط أثناء تفعيل الترجمة الصوتية الحية للتعرف على الكلام دون إنترنت وتحويله إلى صوت مطابق.</string>
+    <string name="grant_permission">السماح بالميكروفون</string>
+    <string name="ocr_limitation_note">تدعم قراءة الشاشة المدمجة النصوص الإنجليزية واليابانية دون إنترنت مباشرة. للترجمة العربية المحروقة في الفيديو، أرفق ملف SRT/VTT/ASS.</string>
+</resources>

@@ -23,8 +23,8 @@ object ArabicTextUtils {
     fun detectLanguageCode(text: String): String {
         return when {
             isMostlyRtl(text) -> "ar"
-            Regex("[\\u4E00-\\u9FFF]").containsMatchIn(text) -> "zh"
-            Regex("[\\u3040-\\u30FF]").containsMatchIn(text) -> "ja"
+            Regex("[\\u3040-\\u30FF\\u3000-\\u303F]").containsMatchIn(text) -> "ja"
+            Regex("[\\u4E00-\\u9FFF]").containsMatchIn(text) -> "ja"
             Regex("[\\uAC00-\\uD7AF]").containsMatchIn(text) -> "ko"
             Regex("[\\u0400-\\u04FF]").containsMatchIn(text) -> "ru"
             Regex("[\\u0900-\\u097F]").containsMatchIn(text) -> "hi"
