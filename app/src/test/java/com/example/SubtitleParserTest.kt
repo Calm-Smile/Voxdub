@@ -105,4 +105,14 @@ class SubtitleParserTest {
         assertEquals("Speaker 1", track.cues[0].speakerLabel)
         assertEquals("Speaker 2", track.cues[1].speakerLabel)
     }
+
+    @Test
+    fun navigationRouteItemsAreAllNonNull() {
+        val items = com.example.ui.navigation.VoxDubRoute.items
+        assertEquals(4, items.size)
+        items.forEach { route ->
+            assertTrue(route.route.isNotBlank())
+            assertTrue(route.label.isNotBlank())
+        }
+    }
 }

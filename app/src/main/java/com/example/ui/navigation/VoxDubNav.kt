@@ -51,19 +51,20 @@ import com.example.ui.screens.PlayerScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.VoicesScreen
 
-sealed class VoxDubRoute(
+enum class VoxDubRoute(
     val route: String,
     val label: String,
     val activeIcon: ImageVector,
     val inactiveIcon: ImageVector,
 ) {
-    data object Library : VoxDubRoute("library", "Library", Icons.Rounded.VideoLibrary, Icons.Outlined.VideoLibrary)
-    data object Player : VoxDubRoute("player", "Player", Icons.Rounded.PlayCircle, Icons.Outlined.PlayCircle)
-    data object Voices : VoxDubRoute("voices", "Voices", Icons.Rounded.RecordVoiceOver, Icons.Outlined.RecordVoiceOver)
-    data object Settings : VoxDubRoute("settings", "Settings", Icons.Rounded.Settings, Icons.Outlined.Settings)
+    Library("library", "Library", Icons.Rounded.VideoLibrary, Icons.Outlined.VideoLibrary),
+    Player("player", "Player", Icons.Rounded.PlayCircle, Icons.Outlined.PlayCircle),
+    Voices("voices", "Voices", Icons.Rounded.RecordVoiceOver, Icons.Outlined.RecordVoiceOver),
+    Settings("settings", "Settings", Icons.Rounded.Settings, Icons.Outlined.Settings);
 
     companion object {
-        val items = listOf(Library, Player, Voices, Settings)
+        val items: List<VoxDubRoute>
+            get() = entries
     }
 }
 
