@@ -174,6 +174,24 @@ class GeminiMediaEngine(context: Context) {
         return false
     }
 
+    private fun formatFriendlyAiError(e: Exception): Exception {
+        val raw = e.message.orEmpty()
+        if (raw.contains("app check", ignoreCase = true)) {
+            val mode = com.example.AppCheckDiagnostics.activeMode
+            val token = com.example.AppCheckDiagnostics.activeDebugToken
+            val detail = when {
+                !token.isNullOrBlank() && mode != "debug-intent" ->
+                    "Add debug token '$token' in Firebase Console → App Check → Apps → com.aistudio.voxdub.qvtkma → Manage debug tokens."
+                mode == "recaptcha" ->
+                    "Re-verify this build's SHA-1/SHA-256 fingerprint or register a debug token in Firebase Console (project gen-lang-client-0128596404 → App Check)."
+                else ->
+                    "Firebase App Check rejected this build ($mode). Run via AI Studio preview or configure App Check in Firebase Console (project gen-lang-client-0128596404)."
+            }
+            return IllegalStateException(detail, e)
+        }
+        return e
+    }
+
     private suspend fun <T> runWithFallback(
         primary: GenerativeModel,
         fallback: GenerativeModel,
@@ -188,11 +206,17 @@ class GeminiMediaEngine(context: Context) {
             throw e
         } catch (e: Exception) {
             if (!isTransientAiFailure(e)) {
-                throw e
+                throw formatFriendlyAiError(e)
             }
             Log.w(TAG, "Primary model hit transient error; failing over", e)
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+        return try {
+            withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw formatFriendlyAiError(e)
+        }
     }
 
     /**
