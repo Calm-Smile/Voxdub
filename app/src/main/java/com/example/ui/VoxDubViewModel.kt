@@ -2,10 +2,14 @@ package com.example.ui
 
 import android.graphics.Bitmap
 import android.net.Uri
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.AppContainer
+import com.example.engine.subtitle.ArabicTextUtils
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import com.example.data.db.SpeakerProfileEntity
 import com.example.data.db.SubtitleCueEntity
 import com.example.data.db.VideoProjectEntity
@@ -68,6 +72,7 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
     private val inFlightTranslations = mutableSetOf<String>()
     private val liveSubtitleOffsetMs = MutableStateFlow<Int?>(null)
     private var stripJob: Job? = null
+    private var ocrInFlight = false
 
     private val activeProjectFlow = selectedProjectId.flatMapLatest { id ->
         if (id == null) flowOf(null) else container.repository.observeProject(id)
@@ -280,15 +285,17 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
         val syncedPosMs = (positionMs - state.settings.subtitleOffsetMs.toLong()).coerceAtLeast(0L)
         val speakersMap = state.activeSpeakers.associateBy { it.label }
         val targetLang = state.settings.translateTargetLang
-        val needsTranslation = state.settings.autoTranslateSubtitles &&
-            !state.settings.translateSourceLang.equals(targetLang, ignoreCase = true)
+        val activeAtPos = state.activeCues.firstOrNull { syncedPosMs >= it.startMs && syncedPosMs < it.endMs }
+        val needsTranslation = state.settings.autoTranslateSubtitles && (
+            !state.settings.translateSourceLang.equals(targetLang, ignoreCase = true) ||
+                (activeAtPos != null && !activeAtPos.languageCode.equals(targetLang, ignoreCase = true))
+            )
 
         // Proactively pre-translate upcoming cues so voice speaks with ZERO lag when cue arrives
         if (needsTranslation) {
             prefetchUpcomingTranslations(syncedPosMs, state.activeCues, targetLang)
         }
 
-        val activeAtPos = state.activeCues.firstOrNull { syncedPosMs >= it.startMs && syncedPosMs < it.endMs }
         val cueNeedsTrans = activeAtPos != null && needsTranslation &&
             !activeAtPos.languageCode.equals(targetLang, ignoreCase = true)
 
@@ -413,56 +420,129 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
     fun processOcrBitmap(bitmap: Bitmap, forceEmit: Boolean = false) {
         val state = uiState.value
         if (!forceEmit && (!state.ocrActive || state.playbackMode != PlaybackMode.SCREEN_OCR)) return
+        if (ocrInFlight && !forceEmit) return
+        ocrInFlight = true
         viewModelScope.launch {
-            val result = container.ocrReader.processFrame(
-                frameBitmap = bitmap,
-                cropTopFraction = state.settings.ocrCropTopFraction,
-                cropBottomFraction = state.settings.ocrCropBottomFraction,
-                scriptMode = state.settings.ocrScript,
-                sourceLangHint = state.settings.translateSourceLang,
-                forceEmit = forceEmit,
-            )
-            if (result == null) return@launch
-            ocrFramesScanned.value = result.framesScanned
-            if (result.confidenceNote != null) {
-                ocrStatusNote.value = result.confidenceNote
-            } else if (result.text.isNotBlank()) {
-                val passLabel = if (result.usedHighContrastFallback) "high-contrast" else "direct"
-                val scriptTag = if (result.detectedScript == "ja") "JA" else "EN"
-                ocrStatusNote.value = "Frame #${result.framesScanned} • $scriptTag • $passLabel pass"
-            }
+            try {
+                val scriptMode = state.settings.ocrScript
+                val preferGeminiVision = scriptMode == "ar" ||
+                    state.settings.translateSourceLang.equals("ar", ignoreCase = true) ||
+                    forceEmit
 
-            if (result.text.isNotBlank() && result.isNewLine) {
-                lastOcrText.value = result.text
-                val detectedSrc = if (result.detectedScript == "ja") "ja" else state.settings.translateSourceLang
-                val sameLang = detectedSrc.equals(state.settings.translateTargetLang, ignoreCase = true)
-                if (state.settings.autoTranslateSubtitles && !sameLang) {
-                    val translated = container.voiceTranslator.translateOffline(
-                        text = result.text,
-                        sourceCode = detectedSrc,
-                        targetCode = state.settings.translateTargetLang,
+                if (!preferGeminiVision) {
+                    // Fast offline ML Kit pass first for Latin / Japanese captions
+                    val mlResult = container.ocrReader.processFrame(
+                        frameBitmap = bitmap,
+                        cropTopFraction = state.settings.ocrCropTopFraction,
+                        cropBottomFraction = state.settings.ocrCropBottomFraction,
+                        scriptMode = scriptMode,
+                        sourceLangHint = state.settings.translateSourceLang,
+                        forceEmit = forceEmit,
                     )
-                    val toSpeak = translated ?: result.text
-                    lastOcrTranslatedText.value = translated.orEmpty()
-                    container.ttsEngine.speakDirect(
-                        text = toSpeak,
-                        speakerLabel = "Screen OCR",
-                        languageCode = if (translated != null) state.settings.translateTargetLang else null,
-                        offlineOnly = state.settings.offlineVoicesOnly,
-                        preserveHarakat = state.settings.preserveArabicHarakat,
-                        flushQueue = true,
-                    )
-                } else {
-                    lastOcrTranslatedText.value = ""
-                    container.ttsEngine.speakDirect(
-                        text = result.text,
-                        speakerLabel = "Screen OCR",
-                        offlineOnly = state.settings.offlineVoicesOnly,
-                        preserveHarakat = state.settings.preserveArabicHarakat,
-                        flushQueue = true,
+                    if (mlResult != null) {
+                        ocrFramesScanned.value = mlResult.framesScanned
+                        if (mlResult.text.isNotBlank()) {
+                            val passLabel = if (mlResult.usedHighContrastFallback) "high-contrast" else "direct"
+                            val scriptTag = if (mlResult.detectedScript == "ja") "JA" else "EN"
+                            ocrStatusNote.value = "Frame #${mlResult.framesScanned} • $scriptTag • $passLabel pass"
+                            if (mlResult.isNewLine) {
+                                handleDetectedOcrText(
+                                    sourceText = mlResult.text,
+                                    detectedSrc = if (mlResult.detectedScript == "ja") "ja" else state.settings.translateSourceLang,
+                                    preTranslated = null,
+                                    state = state,
+                                )
+                            }
+                            return@launch
+                        }
+                    }
+                }
+
+                // Multimodal vision pass: reads ANY Arabic font/size/style as well as stylized EN/JA captions
+                val frameNum = container.ocrReader.incrementFrameCounter()
+                ocrFramesScanned.value = frameNum
+                ocrStatusNote.value = "Reading frame #$frameNum (${scriptMode.uppercase()})…"
+                val visionResult = container.geminiMediaEngine.readHardcodedSubtitle(
+                    frameBitmap = bitmap,
+                    cropTopFraction = state.settings.ocrCropTopFraction,
+                    cropBottomFraction = state.settings.ocrCropBottomFraction,
+                    scriptMode = scriptMode,
+                    sourceLang = state.settings.translateSourceLang,
+                    targetLang = state.settings.translateTargetLang,
+                    autoTranslate = state.settings.autoTranslateSubtitles,
+                    preserveHarakat = state.settings.preserveArabicHarakat,
+                )
+
+                if (visionResult.sourceText.isBlank()) {
+                    ocrStatusNote.value = "No subtitle detected in frame #$frameNum. Adjust crop band around the text."
+                    return@launch
+                }
+
+                val detectedSrc = when {
+                    ArabicTextUtils.containsArabic(visionResult.sourceText) -> "ar"
+                    visionResult.detectedScript in listOf("ja", "en", "ar") -> visionResult.detectedScript
+                    else -> state.settings.translateSourceLang
+                }
+                val isNew = container.ocrReader.recordIfNew(visionResult.sourceText, forceEmit)
+                ocrStatusNote.value = "Frame #$frameNum • ${detectedSrc.uppercase()} • Vision OCR"
+                if (isNew) {
+                    handleDetectedOcrText(
+                        sourceText = visionResult.sourceText,
+                        detectedSrc = detectedSrc,
+                        preTranslated = visionResult.translatedText.takeIf { it.isNotBlank() && it != visionResult.sourceText },
+                        state = state,
                     )
                 }
+            } catch (e: TimeoutCancellationException) {
+                Log.e("VoxDubViewModel", "Vision OCR timed out", e)
+                ocrStatusNote.value = "OCR timed out. Check connection and try Scan Now again."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("VoxDubViewModel", "Vision OCR failed", e)
+                ocrStatusNote.value = "OCR error: ${e.localizedMessage ?: "could not analyze frame"}"
+            } finally {
+                ocrInFlight = false
             }
+        }
+    }
+
+    private suspend fun handleDetectedOcrText(
+        sourceText: String,
+        detectedSrc: String,
+        preTranslated: String?,
+        state: VoxDubUiState,
+    ) {
+        lastOcrText.value = sourceText
+        val targetLang = state.settings.translateTargetLang
+        val sameLang = detectedSrc.equals(targetLang, ignoreCase = true)
+        if (state.settings.autoTranslateSubtitles && !sameLang) {
+            val translated = preTranslated ?: container.voiceTranslator.translateOffline(
+                text = sourceText,
+                sourceCode = detectedSrc,
+                targetCode = targetLang,
+            )
+            val toSpeak = translated ?: sourceText
+            lastOcrTranslatedText.value = translated.orEmpty()
+            container.ttsEngine.speakDirect(
+                text = toSpeak,
+                speakerLabel = "Screen OCR",
+                languageCode = if (translated != null) targetLang else detectedSrc,
+                offlineOnly = state.settings.offlineVoicesOnly,
+                preserveHarakat = state.settings.preserveArabicHarakat,
+                flushQueue = true,
+            )
+        } else {
+            lastOcrTranslatedText.value = ""
+            container.ttsEngine.speakDirect(
+                text = sourceText,
+                speakerLabel = "Screen OCR",
+                // Explicitly pass detectedSrc so Arabic -> Arabic OCR always selects an Arabic voice
+                languageCode = detectedSrc,
+                offlineOnly = state.settings.offlineVoicesOnly,
+                preserveHarakat = state.settings.preserveArabicHarakat,
+                flushQueue = true,
+            )
         }
     }
 
@@ -510,90 +590,89 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
                     return@launch
                 }
 
-                val supportsDirectStt = container.voiceTranslator.supportsDirectFileTranscription()
+                val batchSize = 6
+                val batches = stripResult.segments.chunked(batchSize)
                 var transcribedCount = 0
                 var translatedCount = 0
-                var lastFatalSttError: String? = null
-                var consecutiveFatalErrors = 0
+                var lastError: String? = null
                 val finalTexts = MutableList(stripResult.segments.size) { "" }
 
-                if (supportsDirectStt) {
-                    var abortedStt = false
-                    for (idx in stripResult.segments.indices) {
-                        val seg = stripResult.segments[idx]
-                        container.voiceTranslator.updateStripProgress(
-                            true,
-                            "Transcribing ${idx + 1}/${stripResult.segments.size} (${seg.speakerLabel})…",
+                for ((batchIdx, batch) in batches.withIndex()) {
+                    val startNum = batch.first().index + 1
+                    val endNum = batch.last().index + 1
+                    container.voiceTranslator.updateStripProgress(
+                        true,
+                        "Transcribing & translating $startNum–$endNum / ${stripResult.segments.size} ($srcLang → $tgtLang)…",
+                    )
+                    try {
+                        val batchMap = container.geminiMediaEngine.transcribeAndTranslateBatch(
+                            segments = batch,
+                            sourceLang = srcLang,
+                            targetLang = tgtLang,
+                            preserveHarakat = state.settings.preserveArabicHarakat,
                         )
-                        val stt = container.voiceTranslator.transcribeStrippedPcmSegmentDetailed(seg.pcm16kFile, srcLang)
-                        if (!stt.text.isNullOrBlank()) {
-                            transcribedCount++
-                            consecutiveFatalErrors = 0
-                            if (isSameLanguage) {
-                                finalTexts[idx] = stt.text
-                                translatedCount++
-                            } else {
-                                val translated = container.voiceTranslator.translateOffline(stt.text, srcLang, tgtLang)
-                                if (!translated.isNullOrBlank()) {
+                        for (seg in batch) {
+                            val item = batchMap[seg.index] ?: continue
+                            val outputText = if (isSameLanguage) item.sourceText else item.translatedText
+                            if (outputText.isNotBlank()) {
+                                finalTexts[seg.index] = outputText
+                                transcribedCount++
+                                if (isSameLanguage || item.translatedText.isNotBlank()) {
                                     translatedCount++
-                                    finalTexts[idx] = translated
-                                } else {
-                                    finalTexts[idx] = stt.text
-                                }
-                            }
-                        } else if (!stt.errorMessage.isNullOrBlank()) {
-                            lastFatalSttError = stt.errorMessage
-                            // Abort early on repeated systemic errors (missing pack / unsupported service)
-                            // so we don't stall for minutes failing on hundreds of segments.
-                            val isFatal = stt.errorCode == android.speech.SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ||
-                                stt.errorCode == android.speech.SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
-                                stt.errorCode == android.speech.SpeechRecognizer.ERROR_CANNOT_CHECK_SUPPORT ||
-                                stt.errorCode == android.speech.SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ||
-                                stt.errorCode == android.speech.SpeechRecognizer.ERROR_AUDIO ||
-                                stt.errorCode == android.speech.SpeechRecognizer.ERROR_CLIENT ||
-                                stt.errorCode == android.speech.SpeechRecognizer.ERROR_SERVER_DISCONNECTED
-                            if (isFatal) {
-                                consecutiveFatalErrors++
-                                if (transcribedCount == 0 && consecutiveFatalErrors >= 3) {
-                                    abortedStt = true
-                                    break
                                 }
                             }
                         }
-                        if (idx < stripResult.segments.lastIndex) {
-                            delay(120L)
-                        }
-                    }
-                    if (abortedStt) {
-                        statusBanner.value = "Auto-transcription stopped: ${lastFatalSttError ?: "offline speech pack unavailable"}."
+                    } catch (e: TimeoutCancellationException) {
+                        Log.e("VoxDubViewModel", "Audio batch ${batchIdx + 1} timed out", e)
+                        lastError = "Audio transcription timed out. Check your connection and retry."
+                        if (transcribedCount == 0 && batchIdx >= 1) break
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.e("VoxDubViewModel", "Audio batch ${batchIdx + 1} failed", e)
+                        lastError = e.localizedMessage ?: "Audio transcription failed."
+                        if (transcribedCount == 0) break
                     }
                 }
 
+                val speakerCount = stripResult.speakerPitchesHz.size.coerceAtLeast(1)
+                if (transcribedCount == 0) {
+                    val failMsg = if (!lastError.isNullOrBlank()) {
+                        "Could not transcribe audio ($srcLang → $tgtLang): $lastError"
+                    } else {
+                        "Found ${stripResult.segments.size} audio segments across $speakerCount voice(s), but no spoken words were detected. Check that source language is set correctly ($srcLang)."
+                    }
+                    container.voiceTranslator.updateStripProgress(
+                        isStripping = false,
+                        progressText = failMsg,
+                        wavPath = null,
+                        segmentCount = 0,
+                    )
+                    statusBanner.value = failMsg
+                    return@launch
+                }
+
+                // Keep only transcribed segments so the player & Subtitle Dub list have clean playable lines
+                val validIndices = finalTexts.indices.filter { finalTexts[it].isNotBlank() }
+                val validSegments = validIndices.map { stripResult.segments[it] }
+                val validTexts = validIndices.map { finalTexts[it] }
+
                 val savedCount = container.repository.saveStrippedTranscript(
                     projectId = project.id,
-                    segments = stripResult.segments,
+                    segments = validSegments,
                     speakerPitchesHz = stripResult.speakerPitchesHz,
-                    cueTexts = finalTexts,
+                    cueTexts = validTexts,
                     languageCode = if (translatedCount > 0 || isSameLanguage) tgtLang else srcLang,
                     preserveHarakat = state.settings.preserveArabicHarakat,
                     availableVoices = state.ttsState.voices,
                     offlineOnly = state.settings.offlineVoicesOnly,
                 )
 
-                val speakerCount = stripResult.speakerPitchesHz.size.coerceAtLeast(1)
-                val summary = when {
-                    transcribedCount > 0 && isSameLanguage ->
-                        "Found $savedCount segments across $speakerCount voice(s) and transcribed $transcribedCount line(s) (same-language)."
-                    transcribedCount > 0 && translatedCount == 0 ->
-                        "Transcribed $transcribedCount/$savedCount lines, but translation ($srcLang → $tgtLang) failed. Download both offline packs in Settings."
-                    transcribedCount > 0 ->
-                        "Found $savedCount segments across $speakerCount voice(s) • transcribed $transcribedCount & translated $translatedCount ($srcLang → $tgtLang)."
-                    !supportsDirectStt ->
-                        "Found $savedCount timed segments across $speakerCount voice(s). Direct file speech-to-text requires Android 13+; attach SRT/VTT/ASS subtitles or use Live Mic."
-                    !lastFatalSttError.isNullOrBlank() ->
-                        "Found $savedCount segments across $speakerCount voice(s), but speech-to-text returned: $lastFatalSttError. Attach SRT/VTT/ASS subtitles or download the offline $srcLang speech pack."
-                    else ->
-                        "Found $savedCount timed segments across $speakerCount voice(s), but no clear speech was recognized. Try installing the offline $srcLang speech pack in Android Settings or attaching subtitles."
+                val partialNote = if (lastError != null) " (stopped early: $lastError)" else ""
+                val summary = if (isSameLanguage) {
+                    "Transcribed $savedCount line(s) across $speakerCount voice(s) ($srcLang). Subtitles & voice dub are ready!$partialNote"
+                } else {
+                    "Translated $savedCount line(s) across $speakerCount voice(s) ($srcLang → $tgtLang). Subtitles & Arabic dub are ready!$partialNote"
                 }
 
                 container.voiceTranslator.updateStripProgress(
@@ -603,9 +682,10 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
                     segmentCount = savedCount,
                 )
                 statusBanner.value = summary
-                if (transcribedCount > 0) {
-                    playbackMode.value = PlaybackMode.SUBTITLE_DUB
-                }
+                // Automatically enable subtitle overlay on video and switch to Subtitle Dub so user immediately sees & hears the result!
+                container.preferences.update { it.copy(showSubtitlesOverlay = true) }
+                container.ttsEngine.resetSyncCursor()
+                playbackMode.value = PlaybackMode.SUBTITLE_DUB
             } finally {
                 container.videoAudioExtractor.cleanupTempFiles()
                 stripJob = null

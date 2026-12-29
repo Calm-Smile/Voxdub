@@ -7,6 +7,7 @@ import com.example.data.repository.VoxDubRepository
 import com.example.engine.audio.AudioPitchProfiler
 import com.example.engine.audio.TtsDubEngine
 import com.example.engine.audio.VideoAudioExtractor
+import com.example.engine.ai.GeminiMediaEngine
 import com.example.engine.ocr.HardcodedSubtitleReader
 import com.example.engine.translate.OfflineVoiceTranslator
 
@@ -18,6 +19,7 @@ class AppContainer(application: Application) {
     val repository by lazy { VoxDubRepository(application, database.dao(), pitchProfiler) }
     val ttsEngine by lazy { TtsDubEngine(application) }
     val ocrReader by lazy { HardcodedSubtitleReader() }
+    val geminiMediaEngine by lazy { GeminiMediaEngine() }
     val voiceTranslator by lazy { OfflineVoiceTranslator(application) }
 }
 

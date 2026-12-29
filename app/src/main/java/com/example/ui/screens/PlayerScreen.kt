@@ -727,8 +727,11 @@ fun PlayerScreen(
                 }
             }
 
-            // Live styled subtitle overlay
-            if (hasRealVideo && state.settings.showSubtitlesOverlay && activeCue != null) {
+            // Live styled subtitle overlay (Subtitle Dub cues OR live Screen OCR captions)
+            val ocrDisplayText = if (state.playbackMode == PlaybackMode.SCREEN_OCR) {
+                state.lastOcrTranslatedText.ifBlank { state.lastOcrText }
+            } else ""
+            if (hasRealVideo && state.settings.showSubtitlesOverlay && activeCue != null && state.playbackMode != PlaybackMode.SCREEN_OCR) {
                 val subtitleBottomPad by animateDpAsState(
                     targetValue = if (isFullscreen && showFullscreenControls) 92.dp else 14.dp,
                     animationSpec = tween(durationMillis = 600, easing = FastOutSlowInEasing),
@@ -743,6 +746,28 @@ fun PlayerScreen(
                             vertical = subtitleBottomPad,
                         ),
                 )
+            } else if (hasRealVideo && state.playbackMode == PlaybackMode.SCREEN_OCR && ocrDisplayText.isNotBlank()) {
+                val isRtlOcr = ArabicTextUtils.isMostlyRtl(ocrDisplayText)
+                Surface(
+                    color = subBgColor,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                ) {
+                    CompositionLocalProvider(LocalLayoutDirection provides if (isRtlOcr) LayoutDirection.Rtl else LayoutDirection.Ltr) {
+                        Text(
+                            text = if (state.settings.preserveArabicHarakat) ocrDisplayText else ArabicTextUtils.stripHarakat(ocrDisplayText),
+                            style = ArabicSubtitleStyle.copy(
+                                fontSize = state.settings.subtitleFontSizeSp.sp,
+                                lineHeight = (state.settings.subtitleFontSizeSp * 1.48f).sp,
+                            ),
+                            color = subTextColor,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        )
+                    }
+                }
             }
 
             // Fullscreen bottom transport controls overlay (slow pure fade in/out)
@@ -1043,12 +1068,13 @@ fun PlayerScreen(
                                             }
                                         }
 
-                                        // Offline OCR Script Selector (Auto / English / Japanese)
+                                        // OCR Script Selector (Auto / English / Japanese / Arabic)
                                         SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                                             val scriptOptions = listOf(
                                                 "auto" to if (s.isArabic) "تلقائي" else "Auto",
-                                                "en" to "English",
+                                                "en" to "EN",
                                                 "ja" to "日本語",
+                                                "ar" to "عربي",
                                             )
                                             scriptOptions.forEachIndexed { idx, (code, label) ->
                                                 SegmentedButton(
@@ -1169,7 +1195,10 @@ fun PlayerScreen(
                                             )
                                             FilterChip(
                                                 selected = state.settings.translateSourceLang == "ar" && state.settings.translateTargetLang == "ar",
-                                                onClick = { onSelectPair("ar", "ar") },
+                                                onClick = {
+                                                    onSelectPair("ar", "ar")
+                                                    onOcrScriptChange("ar")
+                                                },
                                                 label = { Text(s.directDubPair, maxLines = 1) },
                                                 modifier = Modifier.testTag("quick_pair_ar_ar"),
                                             )

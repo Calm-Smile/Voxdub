@@ -400,10 +400,20 @@ class VideoAudioExtractor(
     }
 
     private fun writeRawPcm16(outFile: File, samples: FloatArray) {
+        var peak = 0f
+        for (s in samples) {
+            val a = kotlin.math.abs(s)
+            if (a > peak) peak = a
+        }
+        val gain = if (peak in 0.008f..0.65f) {
+            (0.78f / peak).coerceIn(1f, 6f)
+        } else {
+            1f
+        }
         val bytes = ByteArray(samples.size * 2)
         val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
         for (s in samples) {
-            val pcm = (s.coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+            val pcm = ((s * gain).coerceIn(-1f, 1f) * 32767f).toInt().toShort()
             bb.putShort(pcm)
         }
         FileOutputStream(outFile).use { it.write(bytes) }

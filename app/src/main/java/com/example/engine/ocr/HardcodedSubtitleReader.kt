@@ -26,10 +26,9 @@ data class OcrResult(
 )
 
 /**
- * Offline hardcoded subtitle reader bundling BOTH English/Latin AND Japanese (日本語)
- * ML Kit Text Recognition v2 models. Automatically switches or combines recognizers based
- * on the selected OCR script and source language, upscales small subtitle bands, retries with
- * a high-contrast grayscale pass, and deduplicates consecutive identical captions.
+ * Offline hardcoded subtitle reader bundling English/Latin AND Japanese (日本語)
+ * ML Kit Text Recognition v2 models. Arabic and stylized captions are handled by
+ * [com.example.engine.ai.GeminiMediaEngine] via Firebase AI Logic.
  */
 class HardcodedSubtitleReader {
     private val latinRecognizer by lazy {
@@ -47,7 +46,7 @@ class HardcodedSubtitleReader {
         frameBitmap: Bitmap,
         cropTopFraction: Float,
         cropBottomFraction: Float,
-        scriptMode: String = "auto", // "auto", "en", "ja"
+        scriptMode: String = "auto", // "auto", "en", "ja", "ar"
         sourceLangHint: String = "en",
         forceEmit: Boolean = false,
         nowMs: Long = System.currentTimeMillis(),
@@ -78,17 +77,15 @@ class HardcodedSubtitleReader {
 
         val preferJapanese = when (scriptMode) {
             "ja" -> true
-            "en" -> false
+            "en", "ar" -> false
             else -> sourceLangHint.equals("ja", ignoreCase = true)
         }
 
         var enhanced: Bitmap? = null
         return try {
-            // Pass 1: Preferred script on scaled crop
             var (cleaned, usedScript) = recognizeWithMode(scaled, scriptMode, preferJapanese)
             var usedContrast = false
 
-            // Pass 2: High-contrast grayscale pass when captions sit on noisy anime/movie frames
             if (cleaned.length < 2) {
                 enhanced = createHighContrastBitmap(scaled)
                 val retry = recognizeWithMode(enhanced, scriptMode, preferJapanese)
@@ -103,19 +100,11 @@ class HardcodedSubtitleReader {
                     isNewLine = false,
                     detectedScript = usedScript,
                     framesScanned = framesScanned,
-                    confidenceNote = "No EN/JA caption detected (frame #$framesScanned).",
+                    confidenceNote = "No caption detected offline (frame #$framesScanned).",
                 )
             }
 
-            val normalized = normalizeForCompare(cleaned)
-            val similarity = jaccardOrCharSimilarity(normalized, lastRecognizedNormalized)
-            val isNew = forceEmit || similarity < 0.72f || (nowMs - lastEmitTimeMs > 6_500L && normalized != lastRecognizedNormalized)
-
-            if (isNew) {
-                lastRecognizedNormalized = normalized
-                lastEmitTimeMs = nowMs
-            }
-
+            val isNew = recordIfNew(cleaned, forceEmit, nowMs)
             OcrResult(
                 text = cleaned,
                 isNewLine = isNew,
@@ -137,6 +126,27 @@ class HardcodedSubtitleReader {
         }
     }
 
+    /**
+     * Shared deduplication helper for both Gemini Vision OCR and ML Kit offline OCR so consecutive
+     * frames displaying the same subtitle line are only spoken once.
+     */
+    fun recordIfNew(cleaned: String, forceEmit: Boolean, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val normalized = normalizeForCompare(cleaned)
+        if (normalized.isBlank()) return false
+        val similarity = jaccardOrCharSimilarity(normalized, lastRecognizedNormalized)
+        val isNew = forceEmit || similarity < 0.72f || (nowMs - lastEmitTimeMs > 6_500L && normalized != lastRecognizedNormalized)
+        if (isNew) {
+            lastRecognizedNormalized = normalized
+            lastEmitTimeMs = nowMs
+        }
+        return isNew
+    }
+
+    fun incrementFrameCounter(): Int {
+        framesScanned++
+        return framesScanned
+    }
+
     private suspend fun recognizeWithMode(
         bitmap: Bitmap,
         scriptMode: String,
@@ -149,14 +159,12 @@ class HardcodedSubtitleReader {
         if (scriptMode == "en") {
             return runRecognizer(latinRecognizer, image, isJapanese = false) to "en"
         }
-        // Auto mode: run preferred first, and fall back to the other if empty or garbled
         val primary = if (preferJapanese) {
             runRecognizer(japaneseRecognizer, image, isJapanese = true) to "ja"
         } else {
             runRecognizer(latinRecognizer, image, isJapanese = false) to "en"
         }
         if (primary.first.length >= 2) {
-            // If Japanese model actually returned clear Japanese chars, keep it
             if (primary.second == "ja" && containsJapaneseChars(primary.first)) return primary
             if (primary.second == "en" && !looksGarbledLatin(primary.first)) return primary
         }
@@ -253,7 +261,6 @@ class HardcodedSubtitleReader {
         if (a.isBlank() || b.isBlank()) return 0f
         if (a == b) return 1f
         if (containsJapaneseChars(a) || containsJapaneseChars(b)) {
-            // Character-level Jaccard works much better for unspaced Japanese sentences
             val sa = a.replace(" ", "").toSet()
             val sb = b.replace(" ", "").toSet()
             val inter = sa.intersect(sb).size.toFloat()

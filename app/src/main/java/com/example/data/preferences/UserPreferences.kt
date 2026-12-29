@@ -32,7 +32,7 @@ data class UserSettings(
     val ocrIntervalMs: Int = 900,
     val ocrCropTopFraction: Float = 0.72f,
     val ocrCropBottomFraction: Float = 0.96f,
-    val ocrScript: String = "auto", // "auto", "en", "ja"
+    val ocrScript: String = "auto", // "auto", "en", "ja", "ar"
     val translateSourceLang: String = "en",
     val translateTargetLang: String = "ar",
     val autoTranslateSubtitles: Boolean = true,
