@@ -156,10 +156,33 @@ jobs:
         run: |
           if [ ! -s app/google-services.json ] && [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
             echo "Restoring app/google-services.json from GOOGLE_SERVICES_JSON_BASE64 secret…"
-            printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | tr -d '\r\n\t ' | base64 -d > app/google-services.json
+            python3 - <<'PY'
+          import base64, json, os, re, sys
+          raw = os.environ.get("GOOGLE_SERVICES_JSON_BASE64", "").strip()
+          # Support either raw JSON pasted directly or base64-encoded JSON (with any whitespace/newlines)
+          if raw.startswith("{"):
+              data = raw.encode("utf-8")
+          else:
+              cleaned = re.sub(r'[\s\u200b-\u200f\ufeff]+', '', raw).strip('"\'')
+              cleaned = cleaned.replace('-', '+').replace('_', '/')
+              if len(cleaned) % 4 != 0:
+                  cleaned += '=' * (4 - (len(cleaned) % 4))
+              try:
+                  data = base64.b64decode(cleaned, validate=True)
+              except Exception as exc:
+                  print(f"::error::GOOGLE_SERVICES_JSON_BASE64 could not be decoded: {exc}")
+                  sys.exit(1)
+          try:
+              parsed = json.loads(data.decode("utf-8"))
+          except Exception as exc:
+              print(f"::error::Decoded GOOGLE_SERVICES_JSON_BASE64 is not valid JSON: {exc}")
+              sys.exit(1)
+          with open("app/google-services.json", "wb") as f:
+              f.write(json.dumps(parsed, indent=2).encode("utf-8"))
+          PY
           fi
           if [ ! -s app/google-services.json ]; then
-            echo "::error::Missing app/google-services.json! Firebase AI Logic (Arabic OCR & Japanese voice translation) requires this file. Push app/google-services.json from AI Studio to GitHub, or add it as GOOGLE_SERVICES_JSON_BASE64 secret."
+            echo "::error::Missing app/google-services.json! Download it from Firebase Console (project gen-lang-client-0128596404) or AI Studio ZIP export, then either upload it to app/google-services.json in GitHub or paste its contents/base64 into the GOOGLE_SERVICES_JSON_BASE64 secret."
             exit 1
           fi
           if ! grep -q "com.aistudio.voxdub.qvtkma" app/google-services.json; then
