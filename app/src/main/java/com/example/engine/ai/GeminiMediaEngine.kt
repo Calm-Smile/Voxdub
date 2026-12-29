@@ -1,7 +1,9 @@
 package com.example.engine.ai
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.util.Log
+import com.example.ensureFirebaseInitialized
 import com.example.engine.audio.StrippedSpeechSegment
 import com.example.engine.subtitle.ArabicTextUtils
 import com.google.firebase.Firebase
@@ -69,7 +71,17 @@ data class GeminiTranscriptItem(
  *    subtitles (e.g., Japanese episode → Arabic subtitles & voice) without relying on Android's
  *    offline SpeechRecognizer packs.
  */
-class GeminiMediaEngine {
+class GeminiMediaEngine(context: Context) {
+    private val appContext = context.applicationContext
+
+    private fun requireFirebaseReady() {
+        if (!ensureFirebaseInitialized(appContext)) {
+            throw IllegalStateException(
+                "Firebase is not configured in this APK (app/google-services.json was missing during build). " +
+                    "Sync/push app/google-services.json from AI Studio to GitHub and rebuild the APK."
+            )
+        }
+    }
 
     private val ocrSchema = Schema.obj(
         properties = mapOf(
@@ -197,6 +209,7 @@ class GeminiMediaEngine {
         autoTranslate: Boolean,
         preserveHarakat: Boolean,
     ): GeminiOcrResult = withContext(Dispatchers.Default) {
+        requireFirebaseReady()
         val h = frameBitmap.height
         val w = frameBitmap.width
         require(w >= 32 && h >= 32) { "Video frame is too small for subtitle recognition." }
@@ -298,6 +311,7 @@ class GeminiMediaEngine {
         preserveHarakat: Boolean,
     ): Map<Int, GeminiTranscriptItem> = withContext(Dispatchers.IO) {
         if (segments.isEmpty()) return@withContext emptyMap()
+        requireFirebaseReady()
         val sameLang = sourceLang.equals(targetLang, ignoreCase = true)
 
         val srcName = languageName(sourceLang)

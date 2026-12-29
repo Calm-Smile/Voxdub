@@ -19,7 +19,7 @@ class AppContainer(application: Application) {
     val repository by lazy { VoxDubRepository(application, database.dao(), pitchProfiler) }
     val ttsEngine by lazy { TtsDubEngine(application) }
     val ocrReader by lazy { HardcodedSubtitleReader() }
-    val geminiMediaEngine by lazy { GeminiMediaEngine() }
+    val geminiMediaEngine by lazy { GeminiMediaEngine(application) }
     val voiceTranslator by lazy { OfflineVoiceTranslator(application) }
 }
 
