@@ -15,6 +15,11 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -539,9 +544,11 @@ fun PlayerScreen(
                 }
             }
 
-            // Top viewport HUD (always shown in normal mode; tap-toggled in fullscreen)
+            // Top viewport HUD (always shown in normal mode; slow fade in/out in fullscreen)
             AnimatedVisibility(
                 visible = !isFullscreen || showFullscreenControls,
+                enter = fadeIn(animationSpec = tween(durationMillis = 520, easing = FastOutSlowInEasing)),
+                exit = fadeOut(animationSpec = tween(durationMillis = 720, easing = FastOutSlowInEasing)),
                 modifier = Modifier.align(Alignment.TopCenter),
             ) {
                 Row(
@@ -722,21 +729,28 @@ fun PlayerScreen(
 
             // Live styled subtitle overlay
             if (hasRealVideo && state.settings.showSubtitlesOverlay && activeCue != null) {
+                val subtitleBottomPad by animateDpAsState(
+                    targetValue = if (isFullscreen && showFullscreenControls) 92.dp else 14.dp,
+                    animationSpec = tween(durationMillis = 600, easing = FastOutSlowInEasing),
+                    label = "fullscreen_subtitle_bottom_pad",
+                )
                 renderStyledSubtitle(
                     activeCue,
                     Modifier
                         .align(Alignment.BottomCenter)
                         .padding(
                             horizontal = 16.dp,
-                            vertical = if (isFullscreen && showFullscreenControls) 92.dp else 14.dp,
+                            vertical = subtitleBottomPad,
                         ),
                 )
             }
 
-            // Fullscreen bottom transport controls overlay
+            // Fullscreen bottom transport controls overlay (slow pure fade in/out)
             if (isFullscreen) {
                 AnimatedVisibility(
                     visible = showFullscreenControls,
+                    enter = fadeIn(animationSpec = tween(durationMillis = 520, easing = FastOutSlowInEasing)),
+                    exit = fadeOut(animationSpec = tween(durationMillis = 720, easing = FastOutSlowInEasing)),
                     modifier = Modifier.align(Alignment.BottomCenter),
                 ) {
                     Column(

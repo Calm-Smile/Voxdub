@@ -208,7 +208,13 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
                 val project = uiState.value.projects.firstOrNull { it.id == projectId }
                 if (project != null && project.uriString.isNotBlank()) {
                     isAnalyzingPitch.value = true
-                    val summary = container.repository.analyzeProjectPitch(projectId, uiState.value.ttsState.voices)
+                    val voiceLang = if (state.settings.autoTranslateSubtitles) state.settings.translateTargetLang else null
+                    val summary = container.repository.analyzeProjectPitch(
+                        projectId = projectId,
+                        availableVoices = uiState.value.ttsState.voices,
+                        targetVoiceLanguage = voiceLang,
+                        offlineOnly = state.settings.offlineVoicesOnly,
+                    )
                     statusBanner.value = "Loaded $count cues • ${summary.message}"
                     isAnalyzingPitch.value = false
                 }
@@ -643,11 +649,18 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun analyzeActiveProjectPitch() {
-        val project = uiState.value.activeProject ?: return
+        val state = uiState.value
+        val project = state.activeProject ?: return
         if (isAnalyzingPitch.value) return
         viewModelScope.launch {
             isAnalyzingPitch.value = true
-            val summary = container.repository.analyzeProjectPitch(project.id, uiState.value.ttsState.voices)
+            val voiceLang = if (state.settings.autoTranslateSubtitles) state.settings.translateTargetLang else null
+            val summary = container.repository.analyzeProjectPitch(
+                projectId = project.id,
+                availableVoices = state.ttsState.voices,
+                targetVoiceLanguage = voiceLang,
+                offlineOnly = state.settings.offlineVoicesOnly,
+            )
             statusBanner.value = summary.message
             isAnalyzingPitch.value = false
         }

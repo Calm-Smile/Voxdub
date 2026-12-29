@@ -194,13 +194,22 @@ class VoxDubRepository(
     suspend fun analyzeProjectPitch(
         projectId: Long,
         availableVoices: List<com.example.engine.audio.TtsVoiceInfo> = emptyList(),
+        targetVoiceLanguage: String? = null,
+        offlineOnly: Boolean = true,
     ): PitchAnalysisSummary = withContext(Dispatchers.IO) {
         val project = dao.getProjectById(projectId) ?: return@withContext PitchAnalysisSummary(
             emptyList(), emptyList(), 0, "Project not found."
         )
         val cues = dao.getCuesForProject(projectId)
         val speakers = dao.getSpeakersForProject(projectId)
-        val summary = pitchProfiler.analyzeVideoCues(project.uriString, cues, speakers, availableVoices)
+        val summary = pitchProfiler.analyzeVideoCues(
+            videoUriString = project.uriString,
+            cues = cues,
+            speakers = speakers,
+            availableVoices = availableVoices,
+            targetVoiceLanguage = targetVoiceLanguage,
+            offlineOnly = offlineOnly,
+        )
         summary.cueResults.forEach { res ->
             dao.updateCueAudioMetrics(res.cueId, res.pitchHz, res.rmsEnergy)
         }

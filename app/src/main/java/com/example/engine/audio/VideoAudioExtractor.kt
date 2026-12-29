@@ -124,6 +124,7 @@ class VideoAudioExtractor(
                 val pitchHz: Float?,
                 val rms: Float,
                 val zcr: Float,
+                val brightness: Float,
                 val file: File,
             )
             val rawSegments = mutableListOf<RawSegMeta>()
@@ -137,10 +138,11 @@ class VideoAudioExtractor(
                     val endMs = (endFrameExclusive * 20L).coerceAtLeast(startMs + 400L)
                     val rms = computeRms(slice)
                     val zcr = computeZcr(slice)
+                    val brightness = pitchProfiler.computeSpectralBrightness(slice)
                     val pitch = pitchProfiler.estimateMedianPitchYin(slice, targetRate)
                     val segFile = File(workDir, "seg_$idx.pcm")
                     writeRawPcm16(segFile, slice)
-                    rawSegments.add(RawSegMeta(idx, startMs, endMs, pitch, rms, zcr, segFile))
+                    rawSegments.add(RawSegMeta(idx, startMs, endMs, pitch, rms, zcr, brightness, segFile))
                 }
                 segWritePos = 0
                 inSpeech = false
@@ -321,6 +323,7 @@ class VideoAudioExtractor(
                     pitchHz = pitch,
                     rmsEnergy = seg.rms,
                     zcr = seg.zcr,
+                    spectralBrightness = seg.brightness,
                 )
             }
             val clustered = VoiceClusterer.cluster(
