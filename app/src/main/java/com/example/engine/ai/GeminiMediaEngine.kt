@@ -179,13 +179,17 @@ class GeminiMediaEngine(context: Context) {
         if (raw.contains("app check", ignoreCase = true)) {
             val mode = com.example.AppCheckDiagnostics.activeMode
             val token = com.example.AppCheckDiagnostics.activeDebugToken
+            val opts = runCatching { com.google.firebase.FirebaseApp.getInstance().options }.getOrNull()
+            val proj = opts?.projectId ?: "unknown"
+            val appId = opts?.applicationId ?: "unknown"
             val detail = when {
                 !token.isNullOrBlank() && mode != "debug-intent" ->
-                    "Add debug token '$token' in Firebase Console → App Check → Apps → com.aistudio.voxdub.qvtkma → Manage debug tokens."
+                    "App Check ($mode) rejected [$proj / $appId]. Token: '$token'. " +
+                        "Save it under App Check → Apps → com.aistudio.voxdub.qvtkma, then force-stop and reopen the app. ($raw)"
                 mode == "recaptcha" ->
-                    "Re-verify this build's SHA-1/SHA-256 fingerprint or register a debug token in Firebase Console (project gen-lang-client-0128596404 → App Check)."
+                    "App Check (reCAPTCHA) rejected [$proj / $appId]. Verify SHA-1/SHA-256 or register a debug token. ($raw)"
                 else ->
-                    "Firebase App Check rejected this build ($mode). Run via AI Studio preview or configure App Check in Firebase Console (project gen-lang-client-0128596404)."
+                    "App Check ($mode) rejected [$proj / $appId]. ($raw)"
             }
             return IllegalStateException(detail, e)
         }
