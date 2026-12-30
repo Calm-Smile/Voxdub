@@ -174,26 +174,43 @@ class GeminiMediaEngine(context: Context) {
         return false
     }
 
-    private fun formatFriendlyAiError(e: Exception): Exception {
+    private fun formatFriendlyAiError(e: Exception, tokenRefreshNote: String? = null): Exception {
         val raw = e.message.orEmpty()
-        if (raw.contains("app check", ignoreCase = true)) {
+        if (raw.contains("app check", ignoreCase = true) || !tokenRefreshNote.isNullOrBlank()) {
             val mode = com.example.AppCheckDiagnostics.activeMode
             val token = com.example.AppCheckDiagnostics.activeDebugToken
             val opts = runCatching { com.google.firebase.FirebaseApp.getInstance().options }.getOrNull()
             val proj = opts?.projectId ?: "unknown"
             val appId = opts?.applicationId ?: "unknown"
+            val refreshPart = if (!tokenRefreshNote.isNullOrBlank()) " | Token refresh: $tokenRefreshNote" else ""
             val detail = when {
                 !token.isNullOrBlank() && mode != "debug-intent" ->
                     "App Check ($mode) rejected [$proj / $appId]. Token: '$token'. " +
-                        "Save it under App Check → Apps → com.aistudio.voxdub.qvtkma, then force-stop and reopen the app. ($raw)"
+                        "Check for spaces in Firebase Console → App Check → com.aistudio.voxdub.qvtkma → Manage debug tokens, then force-stop and reopen. ($raw$refreshPart)"
                 mode == "recaptcha" ->
-                    "App Check (reCAPTCHA) rejected [$proj / $appId]. Verify SHA-1/SHA-256 or register a debug token. ($raw)"
+                    "App Check (reCAPTCHA) rejected [$proj / $appId]. Verify SHA-1/SHA-256 or register a debug token. ($raw$refreshPart)"
                 else ->
-                    "App Check ($mode) rejected [$proj / $appId]. ($raw)"
+                    "App Check ($mode) rejected [$proj / $appId]. ($raw$refreshPart)"
             }
             return IllegalStateException(detail, e)
         }
         return e
+    }
+
+    private suspend fun tryForceRefreshAppCheckToken(): Result<Boolean> = runCatching {
+        val appCheck = com.google.firebase.appcheck.FirebaseAppCheck.getInstance()
+        val task = appCheck.getAppCheckToken(true)
+        kotlinx.coroutines.suspendCancellableCoroutine<Boolean> { cont ->
+            task.addOnSuccessListener { token ->
+                cont.resumeWith(Result.success(token.token.isNotBlank()))
+            }
+            task.addOnFailureListener { err ->
+                cont.resumeWith(Result.failure(err))
+            }
+            task.addOnCanceledListener {
+                cont.cancel()
+            }
+        }
     }
 
     private suspend fun <T> runWithFallback(
@@ -209,6 +226,22 @@ class GeminiMediaEngine(context: Context) {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (e.message.orEmpty().contains("app check", ignoreCase = true)) {
+                val refresh = tryForceRefreshAppCheckToken()
+                if (refresh.getOrDefault(false)) {
+                    Log.i(TAG, "App Check token force-refreshed; retrying request once.")
+                    return try {
+                        withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
+                    } catch (retryErr: CancellationException) {
+                        throw retryErr
+                    } catch (retryErr: Exception) {
+                        throw formatFriendlyAiError(retryErr, "refreshed token succeeded but API still rejected")
+                    }
+                } else {
+                    val note = refresh.exceptionOrNull()?.localizedMessage ?: "returned empty token"
+                    throw formatFriendlyAiError(e, note)
+                }
+            }
             if (!isTransientAiFailure(e)) {
                 throw formatFriendlyAiError(e)
             }
