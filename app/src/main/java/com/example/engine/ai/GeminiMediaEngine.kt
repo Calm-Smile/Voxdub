@@ -9,6 +9,7 @@ import com.example.engine.subtitle.ArabicTextUtils
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.GenerativeBackend
 import com.google.firebase.ai.type.QuotaExceededException
 import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.Schema
@@ -131,29 +132,36 @@ class GeminiMediaEngine(context: Context) {
         }
     }
 
+    private val firebaseAi by lazy {
+        Firebase.ai(
+            backend = GenerativeBackend.googleAI(),
+            useLimitedUseAppCheckTokens = true,
+        )
+    }
+
     private val primaryOcrModel by lazy {
-        Firebase.ai.generativeModel(
+        firebaseAi.generativeModel(
             modelName = PRIMARY_MODEL,
             generationConfig = ocrConfig(ThinkingLevel.LOW),
         )
     }
 
     private val fallbackOcrModel by lazy {
-        Firebase.ai.generativeModel(
+        firebaseAi.generativeModel(
             modelName = FALLBACK_MODEL,
             generationConfig = ocrConfig(ThinkingLevel.MINIMAL),
         )
     }
 
     private val primaryAudioModel by lazy {
-        Firebase.ai.generativeModel(
+        firebaseAi.generativeModel(
             modelName = PRIMARY_MODEL,
             generationConfig = transcriptConfig(ThinkingLevel.LOW),
         )
     }
 
     private val fallbackAudioModel by lazy {
-        Firebase.ai.generativeModel(
+        firebaseAi.generativeModel(
             modelName = FALLBACK_MODEL,
             generationConfig = transcriptConfig(ThinkingLevel.MINIMAL),
         )
@@ -174,8 +182,62 @@ class GeminiMediaEngine(context: Context) {
         return false
     }
 
+    private fun inspectAppCheckToken(rawToken: String, expireTimeMillis: Long): String {
+        if (rawToken.isBlank()) return "empty token"
+        val nowSec = System.currentTimeMillis() / 1000L
+        val parts = rawToken.split('.')
+        return try {
+            if (parts.size == 3) {
+                val payloadBytes = android.util.Base64.decode(
+                    parts[1],
+                    android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING
+                )
+                val payload = JSONObject(String(payloadBytes, Charsets.UTF_8))
+                val err = payload.optString("error", "")
+                if (err.isNotBlank()) {
+                    "dummy-error=$err"
+                } else {
+                    val sub = payload.optString("sub", "?")
+                    val iat = payload.optLong("iat", -1L)
+                    val exp = payload.optLong("exp", -1L)
+                    val iatAge = if (iat > 0L) "${nowSec - iat}s ago" else "?"
+                    val expIn = if (exp > 0L) "${exp - nowSec}s" else "?"
+                    val ttlMs = if (expireTimeMillis > 0L) "${(expireTimeMillis - System.currentTimeMillis()) / 1000L}s" else "?"
+                    "jwt(sub=$sub, iat=$iatAge, expIn=$expIn, sdkTtl=$ttlMs)"
+                }
+            } else {
+                val decoded = runCatching {
+                    String(
+                        android.util.Base64.decode(
+                            rawToken,
+                            android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING
+                        ),
+                        Charsets.UTF_8
+                    )
+                }.getOrDefault("")
+                if (decoded.contains("error", ignoreCase = true)) {
+                    "dummy($decoded)"
+                } else {
+                    "non-jwt(parts=${parts.size}, len=${rawToken.length})"
+                }
+            }
+        } catch (e: Exception) {
+            "unparseable(parts=${parts.size}, len=${rawToken.length}: ${e.javaClass.simpleName})"
+        }
+    }
+
     private fun formatFriendlyAiError(e: Exception, tokenRefreshNote: String? = null): Exception {
         val raw = e.message.orEmpty()
+        val causeMsg = e.cause?.message?.takeIf { it.isNotBlank() && it != raw }
+        val rawWithMeta = buildString {
+            append(e.javaClass.simpleName)
+            append(": ")
+            append(raw)
+            if (causeMsg != null) {
+                append(" | cause=")
+                append(causeMsg)
+            }
+        }
         if (raw.contains("app check", ignoreCase = true) || !tokenRefreshNote.isNullOrBlank()) {
             val mode = com.example.AppCheckDiagnostics.activeMode
             val token = com.example.AppCheckDiagnostics.activeDebugToken
@@ -186,23 +248,28 @@ class GeminiMediaEngine(context: Context) {
             val detail = when {
                 !token.isNullOrBlank() && mode != "debug-intent" ->
                     "App Check ($mode) rejected [$proj / $appId]. Token: '$token'. " +
-                        "Check for spaces in Firebase Console → App Check → com.aistudio.voxdub.qvtkma → Manage debug tokens, then force-stop and reopen. ($raw$refreshPart)"
+                        "Check device clock (auto date/time), Firebase Console → App Check → com.aistudio.voxdub.qvtkma → Manage debug tokens, then force-stop and reopen. ($rawWithMeta$refreshPart)"
                 mode == "recaptcha" ->
-                    "App Check (reCAPTCHA) rejected [$proj / $appId]. Verify SHA-1/SHA-256 or register a debug token. ($raw$refreshPart)"
+                    "App Check (reCAPTCHA) rejected [$proj / $appId]. Verify SHA-1/SHA-256 or register a debug token. ($rawWithMeta$refreshPart)"
                 else ->
-                    "App Check ($mode) rejected [$proj / $appId]. ($raw$refreshPart)"
+                    "App Check ($mode) rejected [$proj / $appId]. ($rawWithMeta$refreshPart)"
             }
             return IllegalStateException(detail, e)
         }
         return e
     }
 
-    private suspend fun tryForceRefreshAppCheckToken(): Result<Boolean> = runCatching {
+    private data class RefreshCheck(val ok: Boolean, val summary: String)
+
+    private suspend fun tryForceRefreshAppCheckToken(): Result<RefreshCheck> = runCatching {
         val appCheck = com.google.firebase.appcheck.FirebaseAppCheck.getInstance()
-        val task = appCheck.getAppCheckToken(true)
-        kotlinx.coroutines.suspendCancellableCoroutine<Boolean> { cont ->
-            task.addOnSuccessListener { token ->
-                cont.resumeWith(Result.success(token.token.isNotBlank()))
+        val task = appCheck.limitedUseAppCheckToken
+        kotlinx.coroutines.suspendCancellableCoroutine<RefreshCheck> { cont ->
+            task.addOnSuccessListener { result ->
+                val raw = result.token
+                val info = inspectAppCheckToken(raw, result.expireTimeMillis)
+                val isValidJwt = raw.split('.').size == 3 && !info.startsWith("dummy")
+                cont.resumeWith(Result.success(RefreshCheck(ok = isValidJwt, summary = info)))
             }
             task.addOnFailureListener { err ->
                 cont.resumeWith(Result.failure(err))
@@ -228,17 +295,20 @@ class GeminiMediaEngine(context: Context) {
         } catch (e: Exception) {
             if (e.message.orEmpty().contains("app check", ignoreCase = true)) {
                 val refresh = tryForceRefreshAppCheckToken()
-                if (refresh.getOrDefault(false)) {
-                    Log.i(TAG, "App Check token force-refreshed; retrying request once.")
+                val check = refresh.getOrNull()
+                if (check != null && check.ok) {
+                    Log.i(TAG, "App Check token force-refreshed (${check.summary}); retrying request once.")
                     return try {
                         withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
                     } catch (retryErr: CancellationException) {
                         throw retryErr
                     } catch (retryErr: Exception) {
-                        throw formatFriendlyAiError(retryErr, "refreshed token succeeded but API still rejected")
+                        throw formatFriendlyAiError(retryErr, "ok ${check.summary} but API still rejected")
                     }
                 } else {
-                    val note = refresh.exceptionOrNull()?.localizedMessage ?: "returned empty token"
+                    val note = check?.summary
+                        ?: refresh.exceptionOrNull()?.let { "${it.javaClass.simpleName}: ${it.localizedMessage}" }
+                        ?: "returned empty token"
                     throw formatFriendlyAiError(e, note)
                 }
             }
