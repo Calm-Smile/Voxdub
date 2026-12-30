@@ -244,6 +244,22 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
+    fun exportSubtitles(projectId: Long, outputUri: Uri) {
+        viewModelScope.launch {
+            val state = uiState.value
+            val result = container.repository.exportSubtitlesToUri(
+                projectId = projectId,
+                outputUri = outputUri,
+                preserveHarakat = state.settings.preserveArabicHarakat,
+            )
+            result.onSuccess { count ->
+                statusBanner.value = "Downloaded $count subtitle cues as SRT."
+            }.onFailure { err ->
+                statusBanner.value = err.localizedMessage ?: "Failed to save SRT file."
+            }
+        }
+    }
+
     fun loadArabicDemoScript(onReady: (Long) -> Unit = {}) {
         viewModelScope.launch {
             val state = uiState.value
@@ -685,7 +701,7 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
                     return@launch
                 }
 
-                videoOcrProgress.value = 0.97f
+                videoOcrProgress.value = 0.94f
                 videoOcrProgressText.value = "Saving ${merged.size} local subtitle cues…"
                 val savedCount = container.repository.saveScannedOcrSubtitles(
                     projectId = project.id,
@@ -693,8 +709,16 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
                     availableVoices = state.ttsState.voices,
                     offlineOnly = state.settings.offlineVoicesOnly,
                 )
+                videoOcrProgress.value = 0.97f
+                videoOcrProgressText.value = "Matching distinct speaker voices from video audio…"
+                val pitchSummary = container.repository.analyzeProjectPitch(
+                    projectId = project.id,
+                    availableVoices = uiState.value.ttsState.voices,
+                    targetVoiceLanguage = if (autoTranslate && !sameLang) tgtLang else null,
+                    offlineOnly = state.settings.offlineVoicesOnly,
+                )
                 val partialNote = if (lastError != null) " (stopped early: $lastError)" else ""
-                val doneMsg = "Saved $savedCount local subtitle cues from video! Playing in real time with voice dubbing.$partialNote"
+                val doneMsg = "Saved $savedCount local cues • ${pitchSummary.message}$partialNote"
                 videoOcrProgress.value = 1f
                 videoOcrProgressText.value = doneMsg
                 statusBanner.value = doneMsg

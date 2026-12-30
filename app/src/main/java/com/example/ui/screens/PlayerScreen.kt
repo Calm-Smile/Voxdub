@@ -55,6 +55,7 @@ import androidx.compose.material.icons.rounded.AutoGraph
 import androidx.compose.material.icons.rounded.CenterFocusStrong
 import androidx.compose.material.icons.rounded.ClosedCaption
 import androidx.compose.material.icons.rounded.ClosedCaptionDisabled
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Forward5
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
@@ -161,6 +162,7 @@ fun PlayerScreen(
     state: VoxDubUiState,
     onImportVideo: () -> Unit,
     onAttachSubtitle: (Long) -> Unit,
+    onExportSubtitle: (com.example.data.db.VideoProjectEntity) -> Unit = {},
     onLoadArabicDemo: () -> Unit,
     onModeChange: (PlaybackMode) -> Unit,
     onPositionTick: (Long, Boolean) -> Unit,
@@ -988,8 +990,17 @@ fun PlayerScreen(
                             }
                         }
 
-                        // Manual Subtitle Sync Offset Control (shift earlier/later)
+                        // Export generated/loaded subtitles as UTF-8 SRT + Manual Sync Offset Control
                         if (state.activeCues.isNotEmpty()) {
+                            OutlinedButton(
+                                onClick = { onExportSubtitle(project) },
+                                modifier = Modifier.fillMaxWidth().testTag("export_subtitle_srt_button"),
+                                shape = RoundedCornerShape(12.dp),
+                            ) {
+                                Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(17.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("${s.exportSrtBtn} (${state.activeCues.size})", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
                             SubtitleSyncOffsetRow(
                                 offsetMs = state.settings.subtitleOffsetMs,
                                 onOffsetChange = { newOffset ->

@@ -210,7 +210,10 @@ object VoiceClusterer {
         )
     }
 
-    private val GENERIC_SPEAKER_REGEX = Regex("^(speaker|voice|متحدث|صوت)\\s*\\d+.*$", RegexOption.IGNORE_CASE)
+    private val GENERIC_SPEAKER_REGEX = Regex(
+        "^(?:(?:speaker|voice|متحدث|صوت)\\s*\\d+.*|screen\\s*ocr|ocr|caption|subtitle)$",
+        RegexOption.IGNORE_CASE,
+    )
 
     /**
      * Checks whether all speaker labels are generic placeholders ("Speaker 1", "Speaker 2", "Voice 1").

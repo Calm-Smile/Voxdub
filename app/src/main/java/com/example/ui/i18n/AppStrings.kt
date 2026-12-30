@@ -174,6 +174,7 @@ data class AppStrings(
     val fullVideoScanDesc: String,
     val fullVideoScanBtn: String,
     val liveOcrSecondaryTitle: String,
+    val exportSrtBtn: String,
 )
 
 val EnglishStrings = AppStrings(
@@ -341,6 +342,7 @@ val EnglishStrings = AppStrings(
     fullVideoScanDesc = "Scans the crop band once, skips duplicate frames, and saves timed subtitles locally so playback & Arabic voice run smoothly in real time with zero dropped lines.",
     fullVideoScanBtn = "Scan Video & Build Subtitles",
     liveOcrSecondaryTitle = "Quick Frame Check / Live Scan",
+    exportSrtBtn = "Download SRT",
 )
 
 val ArabicStrings = AppStrings(
@@ -508,6 +510,7 @@ val ArabicStrings = AppStrings(
     fullVideoScanDesc = "يمسح نطاق الترجمة مرة واحدة، ويتخطى الإطارات المكررة، ويحفظ ترجمة مؤقتة محليًا لتعمل فورًا في الوقت الفعلي مع الصوت العربي دون فقدان أي سطر.",
     fullVideoScanBtn = "مسح الفيديو وبناء الترجمة",
     liveOcrSecondaryTitle = "فحص سريع للإطار / المسح الحي",
+    exportSrtBtn = "تنزيل SRT",
 )
 
 val LocalAppStrings = staticCompositionLocalOf { EnglishStrings }

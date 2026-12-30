@@ -320,7 +320,7 @@ class VoxDubRepository(
         val rawSpeaker = listOf(
             SpeakerProfileEntity(
                 projectId = projectId,
-                label = "Screen OCR",
+                label = "Speaker 1",
                 colorHex = com.example.ui.theme.SpeakerColorsHex[0],
                 pitchMultiplier = 1.0f,
                 rateMultiplier = 1.0f,
@@ -342,7 +342,7 @@ class VoxDubRepository(
                 endMs = c.endMs,
                 text = c.text,
                 rawText = c.text,
-                speakerLabel = "Screen OCR",
+                speakerLabel = "Speaker 1",
                 languageCode = c.languageCode.ifBlank { primaryLang },
                 isRtl = c.isRtl,
                 hasHarakat = c.hasHarakat,
@@ -358,6 +358,28 @@ class VoxDubRepository(
             hasHarakat = cues.any { it.hasHarakat },
         )
         cues.size
+    }
+
+    suspend fun exportSubtitlesToUri(
+        projectId: Long,
+        outputUri: Uri,
+        preserveHarakat: Boolean,
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cues = dao.getCuesForProject(projectId)
+            if (cues.isEmpty()) error("No subtitles available to export.")
+            val srtText = com.example.engine.subtitle.SubtitleExporter.toSrt(
+                cues = cues,
+                preserveHarakat = preserveHarakat,
+                includeSpeakerPrefix = false,
+                includeUtf8Bom = true,
+            )
+            context.contentResolver.openOutputStream(outputUri, "wt")?.use { out ->
+                out.write(srtText.toByteArray(Charsets.UTF_8))
+                out.flush()
+            } ?: error("Unable to open output file for writing.")
+            cues.count { it.text.isNotBlank() }
+        }
     }
 
     suspend fun updateCueText(cueId: Long, newText: String, languageCode: String, preserveHarakat: Boolean) = withContext(Dispatchers.IO) {

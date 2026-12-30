@@ -47,4 +47,41 @@ class VideoSubtitleScannerTest {
         val changedDiff = VideoSubtitleScanner.compareSignatures(frameA, frameB)
         assertFalse(changedDiff.meanAbsDiff < 10.5f && changedDiff.changedPixelFraction < 0.09f)
     }
+
+    @Test
+    fun exportSrt_formatsArabicCuesWithBomAndSanitizesFilename() {
+        val cues = listOf(
+            com.example.data.db.SubtitleCueEntity(
+                projectId = 1L,
+                cueIndex = 0,
+                startMs = 1_250L,
+                endMs = 3_500L,
+                text = "مَرْحَبًا بِكُمْ",
+                rawText = "مَرْحَبًا بِكُمْ",
+                speakerLabel = "Speaker 1",
+                languageCode = "ar",
+                isRtl = true,
+                hasHarakat = true,
+            ),
+            com.example.data.db.SubtitleCueEntity(
+                projectId = 1L,
+                cueIndex = 1,
+                startMs = 4_000L,
+                endMs = 6_050L,
+                text = "كيف حالكم؟",
+                rawText = "كيف حالكم؟",
+                speakerLabel = "Speaker 2",
+                languageCode = "ar",
+                isRtl = true,
+                hasHarakat = false,
+            ),
+        )
+        val srt = com.example.engine.subtitle.SubtitleExporter.toSrt(cues, preserveHarakat = true)
+        assertTrue(srt.startsWith("\uFEFF1\r\n00:00:01,250 --> 00:00:03,500\r\nمَرْحَبًا بِكُمْ"))
+        assertTrue(srt.contains("2\r\n00:00:04,000 --> 00:00:06,050\r\nكيف حالكم؟"))
+        assertEquals(
+            "My_Episode_1.srt",
+            com.example.engine.subtitle.SubtitleExporter.suggestedFileName("My:Episode*1"),
+        )
+    }
 }

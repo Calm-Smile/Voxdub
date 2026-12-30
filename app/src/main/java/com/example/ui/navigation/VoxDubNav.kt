@@ -80,6 +80,7 @@ fun VoxDubApp(
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: VoxDubRoute.Library.route
     var pendingSubtitleProjectId by remember { mutableStateOf<Long?>(null) }
+    var pendingExportProjectId by remember { mutableStateOf<Long?>(null) }
     var isFullscreen by remember { mutableStateOf(false) }
 
     LaunchedEffect(currentRoute) {
@@ -130,6 +131,16 @@ fun VoxDubApp(
             viewModel.attachSubtitle(projectId, uri)
         }
         pendingSubtitleProjectId = null
+    }
+
+    val exportSubtitleLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/x-subrip")
+    ) { uri ->
+        val projectId = pendingExportProjectId ?: state.activeProject?.id
+        if (uri != null && projectId != null) {
+            viewModel.exportSubtitles(projectId, uri)
+        }
+        pendingExportProjectId = null
     }
 
     val navigateTab: (VoxDubRoute) -> Unit = { dest ->
@@ -248,6 +259,11 @@ fun VoxDubApp(
                                 onAttachSubtitle = { id ->
                                     pendingSubtitleProjectId = id
                                     subtitlePicker.launch(arrayOf("*/*"))
+                                },
+                                onExportSubtitle = { project ->
+                                    pendingExportProjectId = project.id
+                                    val suggested = com.example.engine.subtitle.SubtitleExporter.suggestedFileName(project.title)
+                                    exportSubtitleLauncher.launch(suggested)
                                 },
                                 onLoadArabicDemo = {
                                     viewModel.loadArabicDemoScript()

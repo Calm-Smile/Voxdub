@@ -101,6 +101,8 @@ class VoiceClustererTest {
     fun identifiesGenericVsNamedSpeakerLabels() {
         assertTrue(VoiceClusterer.hasOnlyGenericLabels(listOf("Speaker 1", "Speaker 2")))
         assertTrue(VoiceClusterer.hasOnlyGenericLabels(listOf("Voice 1 (Low)", "Voice 2 (High)")))
+        assertTrue(VoiceClusterer.hasOnlyGenericLabels(listOf("Screen OCR")))
+        assertTrue(VoiceClusterer.hasMostlyGenericCueLabels(List(10) { "Screen OCR" }))
         assertFalse(VoiceClusterer.hasOnlyGenericLabels(listOf("Sarah", "Omar")))
         assertFalse(VoiceClusterer.hasOnlyGenericLabels(listOf("سارة", "عمر")))
 
