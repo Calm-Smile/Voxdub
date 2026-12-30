@@ -262,6 +262,8 @@ fun VoxDubApp(
                                 },
                                 onToggleOcr = viewModel::toggleOcrActive,
                                 onOcrBitmap = viewModel::processOcrBitmap,
+                                onScanFullVideo = viewModel::scanWholeVideoSubtitles,
+                                onCancelFullVideoScan = viewModel::cancelFullVideoScan,
                                 onCropBandChange = { top, bottom ->
                                     viewModel.updateSettings { s ->
                                         s.copy(ocrCropTopFraction = top, ocrCropBottomFraction = bottom)

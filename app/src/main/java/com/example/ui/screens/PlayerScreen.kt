@@ -71,6 +71,7 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
@@ -169,6 +170,8 @@ fun PlayerScreen(
     onToggleOverlay: () -> Unit,
     onToggleOcr: (Boolean) -> Unit,
     onOcrBitmap: (Bitmap, Boolean) -> Unit,
+    onScanFullVideo: () -> Unit = {},
+    onCancelFullVideoScan: () -> Unit = {},
     onCropBandChange: (Float, Float) -> Unit,
     onOcrScriptChange: (String) -> Unit = {},
     onSelectPair: (String, String) -> Unit = { _, _ -> },
@@ -1036,35 +1039,28 @@ fun PlayerScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                             contentPadding = PaddingValues(bottom = 12.dp),
                         ) {
+                            // Primary: Pre-scan the entire video into local Room subtitles for smooth real-time Arabic dubbing
                             item {
-                                Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
+                                Surface(
+                                    shape = MaterialTheme.shapes.large,
+                                    color = MaterialTheme.colorScheme.surfaceContainer,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f), MaterialTheme.shapes.large),
+                                ) {
                                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                modifier = Modifier.weight(1f),
-                                            ) {
-                                                Icon(Icons.Rounded.CenterFocusStrong, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
-                                                Text(s.ocrTitle, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                            }
-                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                OutlinedButton(
-                                                    onClick = { captureHighResFrame()?.let { bmp -> onOcrBitmap(bmp, true) } },
-                                                    enabled = hasRealVideo,
-                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                                    modifier = Modifier.testTag("ocr_scan_now_button"),
-                                                ) {
-                                                    Text(s.scanNow)
-                                                }
-                                                Button(
-                                                    onClick = { onToggleOcr(!state.ocrActive) },
-                                                    enabled = hasRealVideo,
-                                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                                    modifier = Modifier.testTag("toggle_ocr_scan_button"),
-                                                ) {
-                                                    Text(if (state.ocrActive) s.stop else s.autoScan)
-                                                }
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Icon(Icons.Rounded.Subtitles, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(s.fullVideoScanTitle, style = MaterialTheme.typography.titleMedium)
+                                                Text(
+                                                    text = s.fullVideoScanDesc,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
                                             }
                                         }
 
@@ -1106,6 +1102,93 @@ fun PlayerScreen(
                                             },
                                             valueRange = 0.40f..1.0f,
                                         )
+
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Button(
+                                                onClick = onScanFullVideo,
+                                                enabled = hasRealVideo && !state.isScanningVideoOcr,
+                                                modifier = Modifier.weight(1f).testTag("scan_full_video_ocr_button"),
+                                            ) {
+                                                if (state.isScanningVideoOcr) {
+                                                    CircularProgressIndicator(
+                                                        modifier = Modifier.size(16.dp),
+                                                        strokeWidth = 2.dp,
+                                                        color = MaterialTheme.colorScheme.onPrimary,
+                                                    )
+                                                    Spacer(modifier = Modifier.width(8.dp))
+                                                    Text(
+                                                        text = "${(state.videoOcrProgress * 100).toInt()}%",
+                                                        maxLines = 1,
+                                                    )
+                                                } else {
+                                                    Icon(Icons.Rounded.Subtitles, contentDescription = null, modifier = Modifier.size(18.dp))
+                                                    Spacer(modifier = Modifier.width(8.dp))
+                                                    Text(s.fullVideoScanBtn, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                }
+                                            }
+                                            if (state.isScanningVideoOcr) {
+                                                OutlinedButton(
+                                                    onClick = onCancelFullVideoScan,
+                                                    modifier = Modifier.testTag("cancel_full_video_ocr_button"),
+                                                ) {
+                                                    Text(s.cancelLabel, maxLines = 1)
+                                                }
+                                            }
+                                        }
+
+                                        if (state.isScanningVideoOcr) {
+                                            LinearProgressIndicator(
+                                                progress = { state.videoOcrProgress.coerceIn(0f, 1f) },
+                                                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(4.dp)),
+                                            )
+                                        }
+                                        if (!state.videoOcrProgressText.isNullOrBlank()) {
+                                            Text(
+                                                text = state.videoOcrProgressText,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = if (state.isScanningVideoOcr) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Secondary: Test crop band with Scan Now or run live frame-by-frame OCR
+                            item {
+                                Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
+                                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                modifier = Modifier.weight(1f),
+                                            ) {
+                                                Icon(Icons.Rounded.CenterFocusStrong, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
+                                                Text(s.liveOcrSecondaryTitle, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            }
+                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                OutlinedButton(
+                                                    onClick = { captureHighResFrame()?.let { bmp -> onOcrBitmap(bmp, true) } },
+                                                    enabled = hasRealVideo && !state.isScanningVideoOcr,
+                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                                    modifier = Modifier.testTag("ocr_scan_now_button"),
+                                                ) {
+                                                    Text(s.scanNow)
+                                                }
+                                                FilledTonalButton(
+                                                    onClick = { onToggleOcr(!state.ocrActive) },
+                                                    enabled = hasRealVideo && !state.isScanningVideoOcr,
+                                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                                    modifier = Modifier.testTag("toggle_ocr_scan_button"),
+                                                ) {
+                                                    Text(if (state.ocrActive) s.stop else s.autoScan)
+                                                }
+                                            }
+                                        }
 
                                         if (state.ocrStatusNote != null) {
                                             Text(state.ocrStatusNote, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)

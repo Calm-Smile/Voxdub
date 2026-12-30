@@ -305,6 +305,61 @@ class VoxDubRepository(
         cues.size
     }
 
+    suspend fun saveScannedOcrSubtitles(
+        projectId: Long,
+        mergedCues: List<com.example.engine.ocr.MergedSubtitleCue>,
+        availableVoices: List<com.example.engine.audio.TtsVoiceInfo> = emptyList(),
+        offlineOnly: Boolean = true,
+    ): Int = withContext(Dispatchers.IO) {
+        if (mergedCues.isEmpty()) return@withContext 0
+        val primaryLang = mergedCues
+            .groupingBy { it.languageCode.ifBlank { "ar" } }
+            .eachCount()
+            .maxByOrNull { it.value }
+            ?.key ?: "ar"
+        val rawSpeaker = listOf(
+            SpeakerProfileEntity(
+                projectId = projectId,
+                label = "Screen OCR",
+                colorHex = com.example.ui.theme.SpeakerColorsHex[0],
+                pitchMultiplier = 1.0f,
+                rateMultiplier = 1.0f,
+                tonePreset = com.example.engine.subtitle.TonePreset.BALANCED.name,
+                cueCount = mergedCues.size,
+            )
+        )
+        val speakers = com.example.engine.audio.TtsDubEngine.assignDistinctVoices(
+            speakers = rawSpeaker,
+            availableVoices = availableVoices,
+            languageCode = primaryLang,
+            offlineOnly = offlineOnly,
+        )
+        val cues = mergedCues.mapIndexed { idx, c ->
+            SubtitleCueEntity(
+                projectId = projectId,
+                cueIndex = idx,
+                startMs = c.startMs,
+                endMs = c.endMs,
+                text = c.text,
+                rawText = c.text,
+                speakerLabel = "Screen OCR",
+                languageCode = c.languageCode.ifBlank { primaryLang },
+                isRtl = c.isRtl,
+                hasHarakat = c.hasHarakat,
+            )
+        }
+        dao.replaceProjectTranscript(
+            projectId = projectId,
+            cues = cues,
+            speakers = speakers,
+            subtitleUri = null,
+            format = "OCR",
+            languageCode = primaryLang,
+            hasHarakat = cues.any { it.hasHarakat },
+        )
+        cues.size
+    }
+
     suspend fun updateCueText(cueId: Long, newText: String, languageCode: String, preserveHarakat: Boolean) = withContext(Dispatchers.IO) {
         val cleaned = com.example.engine.subtitle.ArabicTextUtils.cleanSubtitleText(newText, preserveHarakat)
         val detectedLang = if (cleaned.isNotBlank()) com.example.engine.subtitle.ArabicTextUtils.detectLanguageCode(cleaned) else languageCode

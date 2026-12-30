@@ -57,6 +57,18 @@ data class GeminiOcrResult(
     val detectedScript: String,
 )
 
+data class ScannedFramePayload(
+    val index: Int,
+    val jpegBytes: ByteArray,
+)
+
+data class GeminiOcrBatchItem(
+    val index: Int,
+    val sourceText: String,
+    val translatedText: String,
+    val detectedScript: String,
+)
+
 data class GeminiTranscriptItem(
     val index: Int,
     val sourceText: String,
@@ -114,10 +126,38 @@ class GeminiMediaEngine(context: Context) {
         )
     )
 
+    private val ocrBatchSchema = Schema.obj(
+        properties = mapOf(
+            "items" to Schema.array(
+                items = Schema.obj(
+                    properties = mapOf(
+                        "index" to Schema.integer(description = "Exact Frame index integer provided before the image."),
+                        "sourceText" to Schema.string(description = "Exact hardcoded subtitle text visible in the image, or empty string if no subtitle."),
+                        "translatedText" to Schema.string(description = "Natural translation into target language, or same as sourceText if same language, or empty string if no subtitle."),
+                        "detectedLanguage" to Schema.enumeration(
+                            values = listOf("ar", "en", "ja", "other", "none"),
+                            description = "Detected language code of the visible subtitle."
+                        ),
+                    )
+                ),
+                description = "One entry per frame image in the batch."
+            )
+        )
+    )
+
     private fun ocrConfig(level: ThinkingLevel) = generationConfig {
         responseMimeType = "application/json"
         responseSchema = ocrSchema
         maxOutputTokens = 4096
+        thinkingConfig = thinkingConfig {
+            thinkingLevel = level
+        }
+    }
+
+    private fun ocrBatchConfig(level: ThinkingLevel) = generationConfig {
+        responseMimeType = "application/json"
+        responseSchema = ocrBatchSchema
+        maxOutputTokens = 8192
         thinkingConfig = thinkingConfig {
             thinkingLevel = level
         }
@@ -150,6 +190,20 @@ class GeminiMediaEngine(context: Context) {
         firebaseAi.generativeModel(
             modelName = FALLBACK_MODEL,
             generationConfig = ocrConfig(ThinkingLevel.MINIMAL),
+        )
+    }
+
+    private val primaryOcrBatchModel by lazy {
+        firebaseAi.generativeModel(
+            modelName = PRIMARY_MODEL,
+            generationConfig = ocrBatchConfig(ThinkingLevel.LOW),
+        )
+    }
+
+    private val fallbackOcrBatchModel by lazy {
+        firebaseAi.generativeModel(
+            modelName = FALLBACK_MODEL,
+            generationConfig = ocrBatchConfig(ThinkingLevel.MINIMAL),
         )
     }
 
@@ -429,6 +483,92 @@ class GeminiMediaEngine(context: Context) {
             if (scaled !== cropped && !scaled.isRecycled) scaled.recycle()
             if (!cropped.isRecycled && cropped !== frameBitmap) cropped.recycle()
         }
+    }
+
+    /**
+     * Reads hardcoded subtitles from a batch of cropped JPEG video frames in ONE structured JSON
+     * Gemini Vision request (8× faster and far fewer App Check token mints than live per-frame OCR).
+     */
+    suspend fun readHardcodedSubtitleBatch(
+        frames: List<ScannedFramePayload>,
+        scriptMode: String,
+        sourceLang: String,
+        targetLang: String,
+        autoTranslate: Boolean,
+        preserveHarakat: Boolean,
+    ): Map<Int, GeminiOcrBatchItem> = withContext(Dispatchers.IO) {
+        if (frames.isEmpty()) return@withContext emptyMap()
+        requireFirebaseReady()
+
+        val scriptHint = when (scriptMode) {
+            "ar" -> "Focus strictly on Arabic (العربية) hardcoded subtitles, even if small, stylized, outlined, or decorative."
+            "ja" -> "Focus on Japanese (日本語) hardcoded subtitles."
+            "en" -> "Focus on English/Latin hardcoded subtitles."
+            else -> "Detect the subtitle language automatically (Arabic, Japanese, English, or other)."
+        }
+        val translateRule = if (autoTranslate && !sourceLang.equals(targetLang, ignoreCase = true)) {
+            "If the subtitle language differs from '$targetLang', translate it naturally into '$targetLang' in translatedText; otherwise set translatedText equal to sourceText."
+        } else {
+            "If the subtitle language is already '$targetLang' (for example Arabic → Arabic), set translatedText equal to sourceText."
+        }
+        val harakatRule = if (preserveHarakat && targetLang.equals("ar", ignoreCase = true)) {
+            "Preserve clear Arabic diacritics only when present/helpful for natural pronunciation."
+        } else {
+            "Write clean Arabic without extra diacritics."
+        }
+
+        val instruction = buildString {
+            appendLine("You will receive ${frames.size} cropped subtitle-band video frames in chronological order, each labeled with its Frame index.")
+            appendLine("For EVERY frame, read ONLY the hardcoded subtitle/caption text overlaid inside that frame. Ignore logos, watermarks, UI icons, signs, and background scenery.")
+            appendLine(scriptHint)
+            appendLine("Preferred source language hint: $sourceLang. Target language: $targetLang.")
+            appendLine(translateRule)
+            appendLine(harakatRule)
+            appendLine("If a frame has no readable subtitle text, return empty strings for sourceText and translatedText and \"none\" for detectedLanguage.")
+            appendLine("Return an entry for EVERY Frame index provided.")
+        }
+
+        val prompt = content {
+            text(instruction)
+            for (frame in frames) {
+                if (frame.jpegBytes.isNotEmpty()) {
+                    text("Frame index=${frame.index}:")
+                    inlineData(frame.jpegBytes, "image/jpeg")
+                }
+            }
+        }
+
+        val jsonString = runWithFallback(primaryOcrBatchModel, fallbackOcrBatchModel) { model ->
+            val buffer = StringBuilder()
+            model.generateContentStream(prompt).collect { chunk ->
+                buffer.append(chunk.text.orEmpty())
+            }
+            buffer.toString()
+        }
+        if (jsonString.isBlank()) return@withContext emptyMap()
+
+        val result = mutableMapOf<Int, GeminiOcrBatchItem>()
+        val json = JSONObject(jsonString)
+        val items = json.optJSONArray("items") ?: return@withContext emptyMap()
+        for (i in 0 until items.length()) {
+            val obj = items.optJSONObject(i) ?: continue
+            val idx = obj.optInt("index", -1)
+            if (idx < 0) continue
+            val srcText = obj.optString("sourceText", "").trim()
+            val transText = obj.optString("translatedText", "").trim()
+            val lang = obj.optString("detectedLanguage", "none").trim().lowercase()
+            if (srcText.isBlank() && transText.isBlank()) continue
+            val cleanedSrc = if (preserveHarakat) srcText else ArabicTextUtils.stripHarakat(srcText)
+            val cleanedTrans = if (preserveHarakat) transText else ArabicTextUtils.stripHarakat(transText)
+            val detected = if (ArabicTextUtils.containsArabic(cleanedSrc)) "ar" else lang
+            result[idx] = GeminiOcrBatchItem(
+                index = idx,
+                sourceText = cleanedSrc,
+                translatedText = cleanedTrans.ifBlank { cleanedSrc },
+                detectedScript = detected,
+            )
+        }
+        result
     }
 
     /**

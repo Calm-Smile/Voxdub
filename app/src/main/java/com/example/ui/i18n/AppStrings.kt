@@ -170,6 +170,10 @@ data class AppStrings(
     val syncExactHint: String,
     val cancelLabel: String,
     val untranscribedCueHint: String,
+    val fullVideoScanTitle: String,
+    val fullVideoScanDesc: String,
+    val fullVideoScanBtn: String,
+    val liveOcrSecondaryTitle: String,
 )
 
 val EnglishStrings = AppStrings(
@@ -333,6 +337,10 @@ val EnglishStrings = AppStrings(
     syncExactHint = "In sync (no shift)",
     cancelLabel = "Cancel",
     untranscribedCueHint = "No speech recognized — tap to edit",
+    fullVideoScanTitle = "Scan Whole Video → Local Subtitles",
+    fullVideoScanDesc = "Scans the crop band once, skips duplicate frames, and saves timed subtitles locally so playback & Arabic voice run smoothly in real time with zero dropped lines.",
+    fullVideoScanBtn = "Scan Video & Build Subtitles",
+    liveOcrSecondaryTitle = "Quick Frame Check / Live Scan",
 )
 
 val ArabicStrings = AppStrings(
@@ -496,6 +504,10 @@ val ArabicStrings = AppStrings(
     syncExactHint = "متزامنة تمامًا (بدون إزاحة)",
     cancelLabel = "إلغاء",
     untranscribedCueHint = "لم يُلتقط كلام — اضغط للتعديل",
+    fullVideoScanTitle = "مسح الفيديو كاملًا ← ترجمة محلية",
+    fullVideoScanDesc = "يمسح نطاق الترجمة مرة واحدة، ويتخطى الإطارات المكررة، ويحفظ ترجمة مؤقتة محليًا لتعمل فورًا في الوقت الفعلي مع الصوت العربي دون فقدان أي سطر.",
+    fullVideoScanBtn = "مسح الفيديو وبناء الترجمة",
+    liveOcrSecondaryTitle = "فحص سريع للإطار / المسح الحي",
 )
 
 val LocalAppStrings = staticCompositionLocalOf { EnglishStrings }

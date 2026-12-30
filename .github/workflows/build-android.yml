@@ -207,6 +207,7 @@ jobs:
             --tests "com.example.ExampleUnitTest" \
             --tests "com.example.SubtitleParserTest" \
             --tests "com.example.VoiceClustererTest" \
+            --tests "com.example.VideoSubtitleScannerTest" \
             -PappVersionCode="$APP_VERSION_CODE" -PappVersionName="$APP_VERSION_NAME" --stacktrace
 
           ./gradlew :app:testDebugUnitTest \

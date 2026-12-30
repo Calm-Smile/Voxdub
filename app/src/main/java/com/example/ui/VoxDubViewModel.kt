@@ -49,6 +49,9 @@ data class VoxDubUiState(
     val lastOcrTranslatedText: String = "",
     val ocrFramesScanned: Int = 0,
     val ocrStatusNote: String? = null,
+    val isScanningVideoOcr: Boolean = false,
+    val videoOcrProgress: Float = 0f,
+    val videoOcrProgressText: String? = null,
     val isAnalyzingPitch: Boolean = false,
     val statusBanner: String? = null,
     val searchQuery: String = "",
@@ -64,6 +67,9 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
     private val lastOcrTranslatedText = MutableStateFlow("")
     private val ocrFramesScanned = MutableStateFlow(0)
     private val ocrStatusNote = MutableStateFlow<String?>(null)
+    private val isScanningVideoOcr = MutableStateFlow(false)
+    private val videoOcrProgress = MutableStateFlow(0f)
+    private val videoOcrProgressText = MutableStateFlow<String?>(null)
     private val isAnalyzingPitch = MutableStateFlow(false)
     private val statusBanner = MutableStateFlow<String?>(null)
     private val searchQuery = MutableStateFlow("")
@@ -72,6 +78,7 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
     private val inFlightTranslations = mutableSetOf<String>()
     private val liveSubtitleOffsetMs = MutableStateFlow<Int?>(null)
     private var stripJob: Job? = null
+    private var fullVideoScanJob: Job? = null
     private var ocrInFlight = false
 
     private val activeProjectFlow = selectedProjectId.flatMapLatest { id ->
@@ -97,7 +104,12 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
     private val ocrMetaFlow = combine(
         ocrFramesScanned,
         ocrStatusNote,
-    ) { frames, note -> frames to note }
+        isScanningVideoOcr,
+        videoOcrProgress,
+        videoOcrProgressText,
+    ) { frames, note, scanning, progress, progressText ->
+        OcrMetaState(frames, note, scanning, progress, progressText)
+    }
 
     private val effectiveSettingsFlow = combine(
         container.preferences.settingsFlow,
@@ -143,8 +155,11 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
             ocrActive = meta.ocrActive,
             lastOcrText = meta.lastOcrText,
             lastOcrTranslatedText = meta.lastOcrTranslatedText,
-            ocrFramesScanned = ocrMeta.first,
-            ocrStatusNote = ocrMeta.second,
+            ocrFramesScanned = ocrMeta.framesScanned,
+            ocrStatusNote = ocrMeta.statusNote,
+            isScanningVideoOcr = ocrMeta.isScanningVideo,
+            videoOcrProgress = ocrMeta.videoProgress,
+            videoOcrProgressText = ocrMeta.videoProgressText,
             isAnalyzingPitch = meta.isAnalyzingPitch,
             statusBanner = engine.statusBanner,
             searchQuery = engine.searchQuery,
@@ -546,6 +561,157 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
+    fun cancelFullVideoScan() {
+        fullVideoScanJob?.cancel()
+        fullVideoScanJob = null
+        isScanningVideoOcr.value = false
+        videoOcrProgress.value = 0f
+        videoOcrProgressText.value = "Full-video subtitle scan cancelled."
+    }
+
+    /**
+     * Pre-scans the entire local video across the user's crop band, deduplicates unchanged frames,
+     * runs batched Gemini Vision OCR (8 frames per request), merges consecutive readings into clean
+     * timed cues, saves them locally in Room, and switches straight to Subtitle Dub for real-time
+     * zero-drop Arabic voice playback.
+     */
+    fun scanWholeVideoSubtitles() {
+        val state = uiState.value
+        val project = state.activeProject ?: return
+        if (project.uriString.isBlank() || isScanningVideoOcr.value) return
+
+        // Stop live frame OCR while batch-scanning the full video
+        ocrActive.value = false
+        fullVideoScanJob?.cancel()
+        fullVideoScanJob = viewModelScope.launch {
+            val scriptMode = state.settings.ocrScript
+            val srcLang = state.settings.translateSourceLang
+            val tgtLang = state.settings.translateTargetLang
+            val preserveHarakat = state.settings.preserveArabicHarakat
+            val autoTranslate = state.settings.autoTranslateSubtitles
+            val sameLang = srcLang.equals(tgtLang, ignoreCase = true)
+
+            isScanningVideoOcr.value = true
+            videoOcrProgress.value = 0.02f
+            videoOcrProgressText.value = "Preparing video subtitle scan…"
+            try {
+                val extraction = container.videoSubtitleScanner.extractCandidateFrames(
+                    videoUriString = project.uriString,
+                    cropTopFraction = state.settings.ocrCropTopFraction,
+                    cropBottomFraction = state.settings.ocrCropBottomFraction,
+                    onProgress = { pct, msg ->
+                        videoOcrProgress.value = pct
+                        videoOcrProgressText.value = msg
+                    },
+                )
+
+                if (extraction.frames.isEmpty()) {
+                    videoOcrProgressText.value = extraction.message
+                    statusBanner.value = extraction.message
+                    return@launch
+                }
+
+                val batchSize = 8
+                val batches = extraction.frames.chunked(batchSize)
+                val rawCues = mutableListOf<com.example.engine.ocr.ScannedRawCue>()
+                var lastError: String? = null
+
+                for ((batchIdx, batch) in batches.withIndex()) {
+                    val startNum = batch.first().index + 1
+                    val endNum = batch.last().index + 1
+                    val baseProgress = 0.45f + (batchIdx.toFloat() / batches.size.toFloat()) * 0.50f
+                    videoOcrProgress.value = baseProgress
+                    videoOcrProgressText.value =
+                        "Reading subtitles $startNum–$endNum / ${extraction.frames.size} (${scriptMode.uppercase()})…"
+
+                    try {
+                        val batchMap = container.geminiMediaEngine.readHardcodedSubtitleBatch(
+                            frames = com.example.engine.ocr.VideoSubtitleScanner.toPayloads(batch),
+                            scriptMode = scriptMode,
+                            sourceLang = srcLang,
+                            targetLang = tgtLang,
+                            autoTranslate = autoTranslate,
+                            preserveHarakat = preserveHarakat,
+                        )
+                        for (frame in batch) {
+                            val item = batchMap[frame.index] ?: continue
+                            val outputText = when {
+                                autoTranslate && !sameLang && item.translatedText.isNotBlank() -> item.translatedText
+                                else -> item.sourceText
+                            }
+                            if (outputText.isNotBlank()) {
+                                val detectedLang = when {
+                                    ArabicTextUtils.containsArabic(outputText) -> "ar"
+                                    autoTranslate && !sameLang && item.translatedText.isNotBlank() -> tgtLang
+                                    item.detectedScript in listOf("ar", "en", "ja") -> item.detectedScript
+                                    else -> ArabicTextUtils.detectLanguageCode(outputText)
+                                }
+                                rawCues.add(
+                                    com.example.engine.ocr.ScannedRawCue(
+                                        startMs = frame.startMs,
+                                        endMs = frame.endMs,
+                                        text = outputText,
+                                        languageCode = detectedLang,
+                                    )
+                                )
+                            }
+                        }
+                    } catch (e: TimeoutCancellationException) {
+                        Log.e("VoxDubViewModel", "Subtitle scan batch ${batchIdx + 1} timed out", e)
+                        lastError = "Batch timed out. Check connection and retry."
+                        if (rawCues.isEmpty() && batchIdx >= 1) break
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.e("VoxDubViewModel", "Subtitle scan batch ${batchIdx + 1} failed", e)
+                        lastError = e.localizedMessage ?: "Vision OCR failed."
+                        if (rawCues.isEmpty()) break
+                    }
+                }
+
+                val merged = com.example.engine.ocr.VideoSubtitleScanner.mergeScannedSubtitleCues(
+                    rawCues = rawCues,
+                    preserveHarakat = preserveHarakat,
+                )
+
+                if (merged.isEmpty()) {
+                    val failMsg = if (!lastError.isNullOrBlank()) {
+                        "Full-video scan failed: $lastError"
+                    } else {
+                        "Scanned ${extraction.frames.size} frame(s), but no readable subtitles were found inside the crop band."
+                    }
+                    videoOcrProgressText.value = failMsg
+                    statusBanner.value = failMsg
+                    return@launch
+                }
+
+                videoOcrProgress.value = 0.97f
+                videoOcrProgressText.value = "Saving ${merged.size} local subtitle cues…"
+                val savedCount = container.repository.saveScannedOcrSubtitles(
+                    projectId = project.id,
+                    mergedCues = merged,
+                    availableVoices = state.ttsState.voices,
+                    offlineOnly = state.settings.offlineVoicesOnly,
+                )
+                val partialNote = if (lastError != null) " (stopped early: $lastError)" else ""
+                val doneMsg = "Saved $savedCount local subtitle cues from video! Playing in real time with voice dubbing.$partialNote"
+                videoOcrProgress.value = 1f
+                videoOcrProgressText.value = doneMsg
+                statusBanner.value = doneMsg
+
+                // Switch immediately to Subtitle Dub with overlay ON for smooth zero-drop playback
+                container.preferences.update { it.copy(showSubtitlesOverlay = true) }
+                container.ttsEngine.resetSyncCursor()
+                playbackMode.value = PlaybackMode.SUBTITLE_DUB
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                isScanningVideoOcr.value = false
+                fullVideoScanJob = null
+            }
+        }
+    }
+
     /**
      * Strips the audio track directly from the active local video, isolates speech segments with VAD,
      * clusters speakers using YIN fundamental frequency (Hz), transcribes segments directly on
@@ -844,6 +1010,7 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
 
     override fun onCleared() {
         stripJob?.cancel()
+        fullVideoScanJob?.cancel()
         container.videoAudioExtractor.cleanupTempFiles()
         container.voiceTranslator.stopLiveListening()
         container.ttsEngine.stopSpeaking()
@@ -864,6 +1031,14 @@ class VoxDubViewModel(private val container: AppContainer) : ViewModel() {
         val lastOcrText: String,
         val lastOcrTranslatedText: String,
         val isAnalyzingPitch: Boolean,
+    )
+
+    private data class OcrMetaState(
+        val framesScanned: Int,
+        val statusNote: String?,
+        val isScanningVideo: Boolean,
+        val videoProgress: Float,
+        val videoProgressText: String?,
     )
 
     private data class EngineSlice(
